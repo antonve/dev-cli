@@ -434,6 +434,7 @@ func (c Client) ApplyRoutes(ctx context.Context, cfg config.Config, deployables 
 	}
 	created, items := time.Now().UTC().Format(time.RFC3339), []any{}
 	legacyRoutes := []string{}
+	edge := cfg.HostTLS == config.HostTLSListenerSet
 	for _, d := range deployables {
 		if d.Kind == "worker" || d.PublicPath == "" && d.InternalHost == "" {
 			continue
@@ -451,6 +452,9 @@ func (c Client) ApplyRoutes(ctx context.Context, cfg config.Config, deployables 
 		}
 		if d.PublicPath != "" && d.Proxy(cfg).Name == "" {
 			directRoutes = append(directRoutes, naming.Resource("route-host-"+d.Name, route))
+			if edge {
+				directRoutes = append(directRoutes, naming.Resource("route-edge-"+d.Name, route))
+			}
 		}
 		if affected[d.Name] {
 			failover, refs := c.failoverResources(cfg, d, directRoutes, owner, branch, revision, baseRef, baseRevision, route, expiry, created)
@@ -472,14 +476,25 @@ func (c Client) ApplyRoutes(ctx context.Context, cfg config.Config, deployables 
 				"filters":     routeHeaderFilters(route, true, d.Proxy(cfg).Name != ""),
 				"backendRefs": publicRefs,
 			}
-			items = append(items, routeObject(d, map[string]any{"name": cfg.GatewayName, "namespace": cfg.GatewayNamespace}, naming.Resource("route-host-"+d.Name, route), []any{route + "." + d.Host(cfg)}, []any{hostRule}, owner, branch, revision, baseRef, baseRevision, route, expiry, created))
+			hosts, rules := []any{route + "." + d.Host(cfg)}, []any{hostRule}
+			items = append(items, routeObject(d, map[string]any{"name": cfg.GatewayName, "namespace": cfg.GatewayNamespace}, naming.Resource("route-host-"+d.Name, route), hosts, rules, owner, branch, revision, baseRef, baseRevision, route, expiry, created))
+			if edge {
+				parent := map[string]any{"name": naming.Resource("branch-edge", route), "kind": "ListenerSet"}
+				items = append(items, routeObject(d, parent, naming.Resource("route-edge-"+d.Name, route), hosts, rules, owner, branch, revision, baseRef, baseRevision, route, expiry, created))
+			}
 			legacyRoutes = append(legacyRoutes, publicRouteName)
 		}
 	}
 	if len(items) == 0 {
 		return nil
 	}
-	if len(cfg.PublicHosts) > 0 && cfg.HostTLS != config.HostTLSGateway {
+	if edge {
+		edgeObjects, err := c.branchEdge(ctx, cfg, owner, branch, revision, baseRef, baseRevision, route, expiry, created)
+		if err != nil {
+			return err
+		}
+		items = append(edgeObjects, items...)
+	} else if len(cfg.PublicHosts) > 0 && cfg.HostTLS != config.HostTLSGateway {
 		hosts, rules := []any{}, []any{}
 		for _, host := range cfg.PublicHosts {
 			host = route + "." + host

@@ -44,10 +44,11 @@ type Config struct {
 	Mode               Mode     `json:"mode"`
 	RefuseChangedPaths []string `json:"refuseChangedPaths"`
 
-	// HostTLS selects who terminates TLS for branch hosts: a per-branch
-	// cert-manager certificate behind an Ingress, or the gateway's own
-	// wildcard listener.
+	// HostTLS selects who terminates TLS for branch hosts.
 	HostTLS                  HostTLS                       `json:"hostTLS"`
+	EdgeGatewayName          string                        `json:"edgeGatewayName"`
+	EdgeGatewayNamespace     string                        `json:"edgeGatewayNamespace"`
+	EdgeGatewayHTTPSection   string                        `json:"edgeGatewayHTTPSection"`
 	InternalGatewayName      string                        `json:"internalGatewayName"`
 	InternalGatewayNamespace string                        `json:"internalGatewayNamespace"`
 	ManifestsRelativeTo      string                        `json:"manifestsRelativeTo"`
@@ -70,6 +71,7 @@ type HostTLS string
 const (
 	HostTLSCertificate HostTLS = "certificate"
 	HostTLSGateway     HostTLS = "gateway"
+	HostTLSListenerSet HostTLS = "listenerSet"
 )
 
 // DeployableOverride replaces a deployable's environment-specific metadata so
@@ -326,12 +328,15 @@ func Load(path string) (Config, error) {
 	switch c.HostTLS {
 	case "":
 		c.HostTLS = HostTLSCertificate
-	case HostTLSCertificate, HostTLSGateway:
+	case HostTLSCertificate, HostTLSGateway, HostTLSListenerSet:
 	default:
-		return Config{}, fmt.Errorf("hostTLS must be certificate or gateway")
+		return Config{}, fmt.Errorf("hostTLS must be certificate, gateway, or listenerSet")
 	}
 	if c.HostTLS == HostTLSCertificate && c.ClusterIssuer == "" {
 		return Config{}, fmt.Errorf("clusterIssuer is required: branch hosts are the only branch selection")
+	}
+	if c.HostTLS == HostTLSListenerSet && (c.ClusterIssuer == "" || c.EdgeGatewayName == "" || c.EdgeGatewayNamespace == "" || c.EdgeGatewayHTTPSection == "") {
+		return Config{}, fmt.Errorf("listenerSet requires clusterIssuer, edgeGatewayName, edgeGatewayNamespace, and edgeGatewayHTTPSection")
 	}
 	switch c.Mode {
 	case "":
@@ -397,6 +402,9 @@ func Load(path string) (Config, error) {
 	}
 	if c.IngressHost != "" && len(c.PublicHosts) == 0 {
 		c.PublicHosts = []string{c.IngressHost}
+	}
+	if c.HostTLS == HostTLSListenerSet && len(c.PublicHosts) == 0 {
+		return Config{}, fmt.Errorf("listenerSet requires publicHosts or ingressHost")
 	}
 	for _, host := range c.PublicHosts {
 		if _, err := deeplink.HostURL(host, strings.Repeat("a", 47), "/"); err != nil {

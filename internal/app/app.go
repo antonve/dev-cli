@@ -344,13 +344,23 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, r execx.R
 			return err
 		}
 		if hasRoutableDeployable(allDeployables) {
-			if err := k.WaitRoutes(ctx, route); err != nil {
-				return err
+			if cfg.HostTLS != config.HostTLSListenerSet {
+				if err := k.WaitRoutes(ctx, route); err != nil {
+					return err
+				}
 			}
 			if len(cfg.PublicHosts) > 0 && cfg.HostTLS != config.HostTLSGateway {
-				name := naming.Resource("tls", route)
+				name := kube.BranchCertificateName(cfg.HostTLS, route)
 				if err := k.WaitCertificate(ctx, name); err != nil {
 					return fmt.Errorf("branch certificate not ready; inspect kubectl --context %s -n %s describe certificate %s: %w", cfg.KubeContext, cfg.Namespace, name, err)
+				}
+			}
+			if cfg.HostTLS == config.HostTLSListenerSet {
+				if err := k.WaitBranchEdge(ctx, route); err != nil {
+					return fmt.Errorf("branch edge listener not ready: %w", err)
+				}
+				if err := k.WaitRoutes(ctx, route); err != nil {
+					return err
 				}
 			}
 		}
@@ -907,6 +917,19 @@ func doctor(ctx context.Context, r execx.Runner, c config.Config, base string, w
 			}
 		}
 		fmt.Fprintln(w, "ok branch hosts")
+	}
+	if c.HostTLS == config.HostTLSListenerSet {
+		for _, args := range [][]string{
+			{"get", "gateway", c.EdgeGatewayName, "--namespace", c.EdgeGatewayNamespace},
+			{"get", "clusterissuer", c.ClusterIssuer},
+			{"auth", "can-i", "create", "listenersets.gateway.networking.k8s.io", "--namespace", c.Namespace},
+			{"auth", "can-i", "create", "certificates.cert-manager.io", "--namespace", c.Namespace},
+		} {
+			if _, err := r.Run(ctx, "kubectl", append([]string{"--context", c.KubeContext}, args...), nil); err != nil {
+				return fmt.Errorf("doctor branch edge: %w", err)
+			}
+		}
+		fmt.Fprintln(w, "ok branch edge")
 	}
 	for _, namespace := range c.Namespaces {
 		for _, resource := range []string{"deployments", "services", "jobs.batch", "leases.coordination.k8s.io"} {
