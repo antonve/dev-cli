@@ -49,6 +49,7 @@ type Config struct {
 	EdgeGatewayName          string                        `json:"edgeGatewayName"`
 	EdgeGatewayNamespace     string                        `json:"edgeGatewayNamespace"`
 	EdgeGatewayHTTPSection   string                        `json:"edgeGatewayHTTPSection"`
+	EdgeBackendService       string                        `json:"edgeBackendService"`
 	InternalGatewayName      string                        `json:"internalGatewayName"`
 	InternalGatewayNamespace string                        `json:"internalGatewayNamespace"`
 	ManifestsRelativeTo      string                        `json:"manifestsRelativeTo"`
@@ -335,8 +336,8 @@ func Load(path string) (Config, error) {
 	if c.HostTLS == HostTLSCertificate && c.ClusterIssuer == "" {
 		return Config{}, fmt.Errorf("clusterIssuer is required: branch hosts are the only branch selection")
 	}
-	if c.HostTLS == HostTLSListenerSet && (c.ClusterIssuer == "" || c.EdgeGatewayName == "" || c.EdgeGatewayNamespace == "" || c.EdgeGatewayHTTPSection == "") {
-		return Config{}, fmt.Errorf("listenerSet requires clusterIssuer, edgeGatewayName, edgeGatewayNamespace, and edgeGatewayHTTPSection")
+	if c.HostTLS == HostTLSListenerSet && (c.ClusterIssuer == "" || c.EdgeGatewayName == "" || c.EdgeGatewayNamespace == "" || c.EdgeGatewayHTTPSection == "" || c.EdgeBackendService == "") {
+		return Config{}, fmt.Errorf("listenerSet requires clusterIssuer, edgeGatewayName, edgeGatewayNamespace, edgeGatewayHTTPSection, and edgeBackendService")
 	}
 	switch c.Mode {
 	case "":

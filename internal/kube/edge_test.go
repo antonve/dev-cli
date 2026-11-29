@@ -31,7 +31,7 @@ func TestListenerSetRoutesShareTheCertificateAndLifecycle(t *testing.T) {
 		Namespace: "routes", PublicHosts: []string{"app.dev.lab", "account.dev.lab"}, ClusterIssuer: "branch-acme",
 		HostTLS: "listenerSet", GatewayName: "internal", GatewayNamespace: "gateway",
 	}
-	edgeConfig := []byte(`{"edgeGatewayName":"edge","edgeGatewayNamespace":"gateway","edgeGatewayHTTPSection":"branches"}`)
+	edgeConfig := []byte(`{"edgeGatewayName":"edge","edgeGatewayNamespace":"gateway","edgeGatewayHTTPSection":"branches","edgeBackendService":"inner-proxy"}`)
 	if err := json.Unmarshal(edgeConfig, &cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +73,7 @@ func TestListenerSetRoutesShareTheCertificateAndLifecycle(t *testing.T) {
 			if strings.Contains(spec, `"sectionName":"branches"`) && strings.Contains(spec, `"scheme":"https"`) {
 				found["redirect"] = true
 			}
-			if strings.Contains(spec, `"kind":"ListenerSet"`) && strings.Contains(spec, `"value":"/api"`) && strings.Contains(spec, "route.account.dev.lab") {
+			if strings.Contains(spec, `"kind":"ListenerSet"`) && strings.Contains(spec, `"name":"inner-proxy","namespace":"gateway","port":80`) && strings.Contains(spec, "route.account.dev.lab") {
 				found["edgeBackend"] = true
 			}
 		}

@@ -43,6 +43,8 @@ func (c Client) branchEdge(ctx context.Context, cfg config.Config, owner, branch
 	}
 
 	certificate := BranchCertificateName(cfg.HostTLS, route)
+	listenerSet := naming.Resource("branch-edge", route)
+	forward := naming.Resource("forward-edge", route)
 	parent := map[string]any{"name": cfg.EdgeGatewayName, "namespace": cfg.EdgeGatewayNamespace}
 	hosts, listeners := []any{}, []any{}
 	for i, suffix := range cfg.PublicHosts {
@@ -64,6 +66,7 @@ func (c Client) branchEdge(ctx context.Context, cfg config.Config, owner, branch
 			}},
 		}
 	}
+	service := config.Deployable{Name: "branch-edge"}
 	return []any{
 		map[string]any{
 			"apiVersion": "cert-manager.io/v1", "kind": "Certificate", "metadata": metadata(certificate),
@@ -72,14 +75,25 @@ func (c Client) branchEdge(ctx context.Context, cfg config.Config, owner, branch
 			}},
 		},
 		map[string]any{
-			"apiVersion": "gateway.networking.k8s.io/v1", "kind": "ListenerSet", "metadata": metadata(naming.Resource("branch-edge", route)),
+			"apiVersion": "gateway.networking.k8s.io/v1", "kind": "ListenerSet", "metadata": metadata(listenerSet),
 			"spec": map[string]any{"parentRef": parent, "listeners": listeners},
 		},
-		routeObject(config.Deployable{Name: "branch-edge"}, map[string]any{
+		routeObject(service, map[string]any{
 			"name": cfg.EdgeGatewayName, "namespace": cfg.EdgeGatewayNamespace, "sectionName": cfg.EdgeGatewayHTTPSection,
 		}, naming.Resource("redirect-edge", route), hosts, []any{map[string]any{"filters": []any{map[string]any{
 			"type": "RequestRedirect", "requestRedirect": map[string]any{"scheme": "https", "statusCode": 308},
 		}}}}, owner, branch, revision, baseRef, baseRevision, route, expiry, created),
+		routeObject(service, map[string]any{"name": listenerSet, "kind": "ListenerSet"}, forward, hosts, []any{map[string]any{
+			"backendRefs": []any{map[string]any{"name": cfg.EdgeBackendService, "namespace": cfg.GatewayNamespace, "port": 80}},
+			"timeouts":    map[string]any{"request": "0s"},
+		}}, owner, branch, revision, baseRef, baseRevision, route, expiry, created),
+		map[string]any{
+			"apiVersion": "gateway.envoyproxy.io/v1alpha1", "kind": "BackendTrafficPolicy", "metadata": metadata(forward),
+			"spec": map[string]any{
+				"targetRefs": []any{map[string]any{"group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "name": forward}},
+				"timeout":    map[string]any{"http": map[string]any{"streamIdleTimeout": "3600s"}},
+			},
+		},
 	}, nil
 }
 
