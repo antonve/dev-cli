@@ -67,6 +67,8 @@ plus `clusterIssuer` unless `hostTLS: gateway`.
 | `ingressClass` | `nginx` |
 | `gatewayName` | `dev-cli-playground` |
 | `gatewayNamespace` | `namespace` |
+| `hostTLS` | `certificate`; see [branch hostnames](architecture.md#branch-hostnames) |
+| `edgeGatewayName`, `edgeGatewayNamespace`, `edgeGatewayHTTPSection`, `edgeBackendService` | required for `hostTLS: listenerSet` |
 | `internalGateway` | `http://dev-cli-gateway.<namespace>.svc.cluster.local` |
 | `taskLockNamespace` | `namespace` |
 | `ttl` | `8h` |

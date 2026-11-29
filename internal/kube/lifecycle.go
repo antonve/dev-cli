@@ -133,6 +133,6 @@ func (c Client) SaveLifecycle(ctx context.Context, route string, m Lifecycle) er
 }
 
 func (c Client) DeleteLifecycle(ctx context.Context, owner, route string) error {
-	_, err := c.RunKubectl(ctx, []string{"delete", "configmap", "-l", ManagedLabel + "=dev-cli," + OwnerLabel + "=" + naming.Slug(owner, 40) + "," + RouteLabel + "=" + route + "," + LifecycleLabel + "=true", "--ignore-not-found=true", "--wait=true"}, nil)
+	_, err := c.RunKubectl(ctx, []string{"delete", "configmap", "-l", ManagedLabel + "=dev-cli," + OwnerLabel + "=" + naming.Slug(owner, 40) + "," + RouteLabel + "=" + route + "," + LifecycleLabel + "=true", "--ignore-not-found=true", "--cascade=foreground", "--wait=true", "--timeout=120s"}, nil)
 	return err
 }

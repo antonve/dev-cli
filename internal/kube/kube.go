@@ -25,7 +25,7 @@ const (
 	RouteLabel     = "dev-cli.io/route"
 	OwnerLabel     = "dev-cli.io/owner"
 	ServiceLabel   = "dev-cli.io/service"
-	CLIVersion     = "v0.12.0"
+	CLIVersion     = "v0.13.0"
 	ownedResources = "deployment,service,configmap,httproute,backends.gateway.envoyproxy.io,backendtrafficpolicies.gateway.envoyproxy.io,ingresses.networking.k8s.io"
 )
 
@@ -434,6 +434,7 @@ func (c Client) ApplyRoutes(ctx context.Context, cfg config.Config, deployables 
 	}
 	created, items := time.Now().UTC().Format(time.RFC3339), []any{}
 	legacyRoutes := []string{}
+	edge := cfg.HostTLS == config.HostTLSListenerSet
 	for _, d := range deployables {
 		if d.Kind == "worker" || d.PublicPath == "" && d.InternalHost == "" {
 			continue
@@ -479,7 +480,13 @@ func (c Client) ApplyRoutes(ctx context.Context, cfg config.Config, deployables 
 	if len(items) == 0 {
 		return nil
 	}
-	if len(cfg.PublicHosts) > 0 && cfg.HostTLS != config.HostTLSGateway {
+	if edge {
+		edgeObjects, err := c.branchEdge(ctx, cfg, owner, branch, revision, baseRef, baseRevision, route, expiry, created)
+		if err != nil {
+			return err
+		}
+		items = append(edgeObjects, items...)
+	} else if len(cfg.PublicHosts) > 0 && cfg.HostTLS != config.HostTLSGateway {
 		hosts, rules := []any{}, []any{}
 		for _, host := range cfg.PublicHosts {
 			host = route + "." + host

@@ -124,10 +124,22 @@ the only thing that selects a branch; see [branch links](deep-links.md).
 | --- | --- | --- |
 | `certificate` (default) | One host-only HTTPRoute per public deployable, plus one Ingress covering every branch host, with a cert-manager certificate. | `clusterIssuer`; cert-manager running with `--enable-certificate-owner-ref=true` so deleting the Ingress also deletes its Certificate and Secret. |
 | `gateway` | Host routes attached straight to the public Gateway. No Ingress or certificate. | A wildcard listener on the Gateway that terminates TLS and admits routes from the routing namespace. |
+| `listenerSet` | Per-branch Certificate and HTTPS ListenerSet. HTTPS forwards to the existing routing Gateway, and HTTP redirects on the shared edge Gateway. | `clusterIssuer`, `edgeGatewayName`, `edgeGatewayNamespace`, `edgeGatewayHTTPSection`, and `edgeBackendService`. |
 
 With `certificate`, startup waits up to 120 seconds for the certificate and
 fails with a `kubectl describe` hint if it isn't ready. `dev down` and expiry
 delete the Ingress.
+
+With `listenerSet`, configure the edge Gateway to admit ListenerSets and HTTP
+routes from the routing namespace. Each branch hostname must resolve to that
+Gateway. Set `edgeBackendService` to the in-cluster routing Gateway's Service
+name in `gatewayNamespace`, and grant the edge route's namespace access to
+that Service with a ReferenceGrant. The issuer's HTTP-01 solver must attach to the same
+`edgeGatewayHTTPSection` as the redirect so the exact challenge path takes
+priority. Startup waits for issuance, the programmed ListenerSet, and route
+admission. The lifecycle marker owns the ListenerSet and Certificate. With
+cert-manager's certificate owner references enabled, teardown also removes the
+issued Secret. The CLI does not need Secret access.
 
 Routes for `internalHost` attach to `internalGatewayName` and
 `internalGatewayNamespace`, which default to the public Gateway.
