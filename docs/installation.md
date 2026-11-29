@@ -2,8 +2,9 @@
 
 ## Install the CLI
 
-You need Go 1.24 or later on Linux or macOS. Bazel is not needed for the CLI
-itself.
+The CLI builds with Go 1.27.4 or later, on Linux or macOS 13 Ventura or later.
+Go 1.21 or later downloads 1.27.4 by itself unless `GOTOOLCHAIN=local` is set.
+Bazel is not needed for the CLI itself.
 
 The module is private, so Go must skip the public module proxy for it, and
 your Git credentials need read access:
