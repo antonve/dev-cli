@@ -29,7 +29,7 @@ manual image pushes, `kubectl cp`, restarts, or app-side branch switches.
 1. Read the repository's instructions and `.dev/config.yaml` (or
    `.dev/config.json`). If both exist, pass the same `--config <path>` to
    every command.
-2. Run `dev version`. This skill describes v0.11. If `dev` is older or
+2. Run `dev version`. This skill describes v0.13. If `dev` is older or
    missing, install it:
    `GOPRIVATE=github.com/antonve/dev-cli go install github.com/antonve/dev-cli/cmd/dev@latest`
    (existing Git credentials are enough; Bazel belongs to the repository).
@@ -136,6 +136,9 @@ alone leaves the Kubernetes resources running.
 retained dependency data. Don't use it to remove someone's active
 environment, and don't suggest that expired environments get removed in the
 background. Cleanup only runs on `dev up`, `dev status` and `dev cleanup`.
+
+Without the checkout, an operator can remove a route from its cluster marker
+alone: `dev down --headless --namespace <routing namespace> --route <route>`.
 
 If teardown fails, read the hook Job logs, fix the cause and rerun
 `dev down` or `dev cleanup`. Never delete the lifecycle marker by hand.
