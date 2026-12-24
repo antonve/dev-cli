@@ -52,7 +52,11 @@ func (c Client) failoverResources(cfg config.Config, d config.Deployable, routeN
 		"apiVersion": "gateway.envoyproxy.io/v1alpha1", "kind": "BackendTrafficPolicy",
 		"metadata": map[string]any{"name": name, "labels": labels(owner, route, d.Name), "annotations": annotations(owner, branch, revision, baseRef, baseRevision, "", expiry, created)},
 		"spec": map[string]any{
-			"dns":        map[string]any{"dnsRefreshRate": "1s", "respectDnsTtl": false},
+			"dns": map[string]any{"dnsRefreshRate": "1s", "respectDnsTtl": false},
+			// Node closes a connection that has been idle for 6 seconds. Envoy must
+			// close it first: a request sent on it at that moment gets a 503. This
+			// policy replaces the Gateway's own, so it can't rely on a value there.
+			"timeout":    map[string]any{"http": map[string]any{"connectionIdleTimeout": "3s"}},
 			"targetRefs": targetRefs,
 			"healthCheck": map[string]any{"active": map[string]any{
 				"type":               "HTTP",
