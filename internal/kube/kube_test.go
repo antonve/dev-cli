@@ -488,6 +488,11 @@ func TestRoutesUseOverlayAndBaseIndependently(t *testing.T) {
 	if dns["dnsRefreshRate"] != "1s" || dns["respectDnsTtl"] != false {
 		t.Fatalf("overlay DNS convergence is unbounded by the development interval: %#v", dns)
 	}
+	timeout, _ := policy["timeout"].(map[string]any)
+	http, _ := timeout["http"].(map[string]any)
+	if http["connectionIdleTimeout"] != "3s" {
+		t.Fatalf("Envoy can reuse a connection that the app is closing: %#v", timeout)
+	}
 }
 
 func TestRouteAdmissionMustMatchCurrentGeneration(t *testing.T) {
