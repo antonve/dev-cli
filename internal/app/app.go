@@ -768,7 +768,8 @@ func cleanupRoute(ctx context.Context, k kube.Client, cfg config.Config, route s
 	if err != nil {
 		return false, err
 	}
-	if !now.After(expiries[route]) {
+	// A route that is gone by now was removed by someone else.
+	if expiry, ok := expiries[route]; !ok || !now.After(expiry) {
 		return false, nil
 	}
 	marker, err := k.ReadLifecycle(ctx, route)

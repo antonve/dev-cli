@@ -80,18 +80,7 @@ func headlessReady(route string, m *kube.Lifecycle) error {
 // cleanupHeadless tears down expired routes that have a self-sufficient
 // marker in the routing namespace. Other expired routes are left untouched.
 func cleanupHeadless(ctx context.Context, k kube.Client, now time.Time, w io.Writer) (int, error) {
-	seen := map[string]map[string]time.Time{}
-	expiries := func(namespace string) (map[string]time.Time, error) {
-		if seen[namespace] == nil {
-			found, err := k.In(namespace).Cleanup(ctx, now)
-			if err != nil {
-				return nil, err
-			}
-			seen[namespace] = found
-		}
-		return seen[namespace], nil
-	}
-	routing, err := expiries(k.Namespace)
+	routing, err := k.Cleanup(ctx, now)
 	if err != nil {
 		return 0, err
 	}
@@ -105,7 +94,7 @@ func cleanupHeadless(ctx context.Context, k kube.Client, now time.Time, w io.Wri
 	removed := 0
 	var failures []error
 	for _, route := range routes {
-		done, err := cleanupRouteHeadless(ctx, k, route, routing[route], now, expiries, w)
+		done, err := cleanupRouteHeadless(ctx, k, route, now, w)
 		if done {
 			removed++
 		}
@@ -120,8 +109,9 @@ func cleanupHeadless(ctx context.Context, k kube.Client, now time.Time, w io.Wri
 	return removed, errors.Join(failures...)
 }
 
-// cleanupRouteHeadless reports whether it removed the route.
-func cleanupRouteHeadless(ctx context.Context, k kube.Client, route string, expiry, now time.Time, expiries func(string) (map[string]time.Time, error), w io.Writer) (bool, error) {
+// cleanupRouteHeadless reports whether it removed the route. It reads the expiries again, because tearing down the
+// routes before this one can take minutes, in which its owner may have renewed or removed it.
+func cleanupRouteHeadless(ctx context.Context, k kube.Client, route string, now time.Time, w io.Writer) (bool, error) {
 	marker, err := k.ReadLifecycle(ctx, route)
 	if err != nil {
 		return false, err
@@ -134,13 +124,10 @@ func cleanupRouteHeadless(ctx context.Context, k kube.Client, route string, expi
 		fmt.Fprintf(w, "warning: %v\n", err)
 		return false, nil
 	}
-	// The route may have been renewed while the ones before it were torn down.
-	if marker.Expiry.After(expiry) {
-		expiry = marker.Expiry
-	}
-	// A live overlay in a workload namespace keeps the route alive.
-	for _, namespace := range marker.Teardown.Namespaces {
-		found, err := expiries(namespace)
+	// A live overlay in the routing or a workload namespace keeps the route alive.
+	expiry := marker.Expiry
+	for _, namespace := range append([]string{k.Namespace}, marker.Teardown.Namespaces...) {
+		found, err := k.In(namespace).Cleanup(ctx, now)
 		if err != nil {
 			return false, err
 		}
