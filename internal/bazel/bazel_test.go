@@ -133,3 +133,34 @@ func TestAbsoluteOutputPathsAreUnchanged(t *testing.T) {
 		t.Fatalf("outputPath = %q, %v, calls %v", out, err, r.calls)
 	}
 }
+
+// queryRunner serves the source files of a workspace and records the affected-deployables query.
+type queryRunner struct {
+	sources string
+	rdeps   string
+}
+
+func (r *queryRunner) Run(_ context.Context, _ string, args []string, _ io.Reader) ([]byte, error) {
+	switch {
+	case strings.HasPrefix(args[1], "rdeps("):
+		r.rdeps = args[1]
+		return nil, nil
+	case strings.HasPrefix(args[1], `kind("source file"`):
+		return []byte(r.sources), nil
+	}
+	return []byte("//web:dev"), nil
+}
+func (*queryRunner) Stream(context.Context, string, []string, io.Reader, io.Writer, io.Writer) error {
+	return nil
+}
+
+// Bazel's query language ends an unquoted word at a brace, as in TanStack Router's optional path parameters.
+func TestMetadataQuotesChangedLabels(t *testing.T) {
+	r := &queryRunner{sources: "//web:routes/{-$page}.tsx\n//web:main.ts"}
+	if _, err := (Bazel{Run: r}).Metadata(context.Background(), "kind(dev_deployable, //...)", []string{"web/routes/{-$page}.tsx", "web/main.ts"}); err != nil {
+		t.Fatal(err)
+	}
+	if want := `set("//web:routes/{-$page}.tsx" "//web:main.ts")`; !strings.Contains(r.rdeps, want) {
+		t.Fatalf("query %s does not contain %s", r.rdeps, want)
+	}
+}
