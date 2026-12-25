@@ -120,16 +120,24 @@ func TestProductionDownAfterFailedTeardownImage(t *testing.T) {
 	}
 }
 
-// recordingRunner logs kubectl calls and serves the deployables named in targets.
+// recordingRunner logs kubectl calls and serves the deployables named in targets, of which affected (all if nil) changed.
 type recordingRunner struct {
 	*loggedOutRunner
-	targets []string
-	kubectl []string
+	targets, affected []string
+	kubectl           []string
 }
 
 func (r *recordingRunner) Run(ctx context.Context, command string, args []string, in io.Reader) ([]byte, error) {
 	if command == "kubectl" {
 		r.kubectl = append(r.kubectl, strings.Join(args, " "))
+	}
+	if command == "bazel" && args[0] == "query" && r.affected != nil {
+		if strings.Contains(strings.Join(args, " "), "source file") {
+			return []byte("//" + filepath.Dir(r.changed) + ":" + filepath.Base(r.changed)), nil
+		}
+		if strings.Contains(strings.Join(args, " "), "rdeps(") {
+			return []byte(strings.Join(r.affected, "\n")), nil
+		}
 	}
 	if command == "bazel" && args[0] == "query" && !strings.Contains(strings.Join(args, " "), "--output=build") {
 		return []byte(strings.Join(r.targets, "\n")), nil
@@ -142,7 +150,8 @@ func (r *recordingRunner) Run(ctx context.Context, command string, args []string
 
 // A failed redeploy that drops a dependency or a deployable leaves what the last hooked deploy made to teardown.
 func TestProductionDownUndoesTheLastHookedDeploy(t *testing.T) {
-	for _, dropped := range []string{"dependency", "deployable"} {
+	// "added" selects a deployable only in the failed deploy, so its afterStop must not run.
+	for _, dropped := range []string{"dependency", "deployable", "added"} {
 		t.Run(dropped, func(t *testing.T) {
 			base, path, _ := productionFixture(t, false)
 			r := &recordingRunner{loggedOutRunner: &loggedOutRunner{productionRunner: base}, targets: []string{"//:worker", "//:api"}}
@@ -194,6 +203,9 @@ func TestProductionDownUndoesTheLastHookedDeploy(t *testing.T) {
 
 			// The first deploy runs every hook and records the dependency, then stops at the overlay.
 			configure(func(map[string]any) {})
+			if dropped == "added" {
+				r.affected = []string{"//:api"}
+			}
 			r.stopOverlay = true
 			if out, err := dev("up"); err == nil || err.Error() != "overlay boundary" {
 				t.Fatalf("first up did not reach the overlay: %v\n%s", err, out)
@@ -206,11 +218,17 @@ func TestProductionDownUndoesTheLastHookedDeploy(t *testing.T) {
 					delete(cfg, "dependencies")
 					return
 				}
+				if dropped == "added" {
+					return
+				}
 				delete(cfg["deployables"].(map[string]any), "worker")
 				delete(cfg["hooks"].(map[string]any), "deployables")
 			})
-			if dropped == "deployable" {
+			switch dropped {
+			case "deployable":
 				r.targets = []string{"//:api"}
+			case "added":
+				r.affected = nil
 			}
 			r.loggedOut = true
 			r.published.Store(false)
@@ -228,6 +246,17 @@ func TestProductionDownUndoesTheLastHookedDeploy(t *testing.T) {
 			if dropped == "deployable" && eventIndex(r.events, "job:clear") < 0 {
 				t.Fatalf("down skipped the dropped deployable's afterStop: %v", r.events)
 			}
+			if dropped == "added" && eventIndex(r.events, "job:clear") >= 0 {
+				t.Fatalf("down ran the afterStop of a deployable that never started: %v", r.events)
+			}
 		})
+	}
+}
+
+func TestProductionDownWithoutMarker(t *testing.T) {
+	base, path, _ := productionFixture(t, false)
+	var out bytes.Buffer
+	if err := run(context.Background(), []string{"down", "--config", path, "--owner", "alice"}, &out, &out, base); err != nil {
+		t.Fatalf("down of a route that was never deployed: %v\n%s", err, out.String())
 	}
 }

@@ -288,12 +288,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, r execx.R
 		if production && (previous.Teardown != nil || previous.Hooks.Empty()) {
 			// This deploy's hooks replace the previous deploy's, or none, together with their record: until then
 			// they haven't run, and teardown could not get their images.
-			lifecycle.Hooks = previous.Hooks
-			for _, name := range previous.Deployables {
-				if !slices.Contains(lifecycle.Deployables, name) {
-					lifecycle.Deployables = append(lifecycle.Deployables, name)
-				}
-			}
+			lifecycle.Hooks, lifecycle.Deployables = previous.Hooks, previous.Deployables
 		}
 		if err := k.WriteLifecycle(ctx, lifecycle, branch, rev, c.base, merge, route, expiry); err != nil {
 			return err
@@ -311,7 +306,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, r execx.R
 		if err != nil {
 			return err
 		}
-		if err := saveTeardown(ctx, k, route, cfg.Hooks, teardown); err != nil {
+		if err := saveTeardown(ctx, k, route, cfg.Hooks, deployableNames, teardown); err != nil {
 			return err
 		}
 		for _, name := range selectedDependencies {
@@ -569,7 +564,7 @@ func runHooks(ctx context.Context, k kube.Client, bz bazel.Bazel, cfg config.Con
 // saveTeardown adds the teardown record to the marker's data only. The
 // heartbeat renews the expiry annotation meanwhile, and only up writes the
 // data, so patching the data can't lose a renewal.
-func saveTeardown(ctx context.Context, k kube.Client, route string, hooks config.Hooks, teardown *kube.Teardown) error {
+func saveTeardown(ctx context.Context, k kube.Client, route string, hooks config.Hooks, deployables []string, teardown *kube.Teardown) error {
 	current, err := k.ReadLifecycle(ctx, route)
 	if err != nil {
 		return err
@@ -578,13 +573,19 @@ func saveTeardown(ctx context.Context, k kube.Client, route string, hooks config
 		return fmt.Errorf("lifecycle marker for route %s disappeared during startup", route)
 	}
 	current.Hooks, current.Teardown = hooks, teardown
+	// A deployable from an earlier deploy may still run, so its afterStop stays.
+	for _, name := range deployables {
+		if !slices.Contains(current.Deployables, name) {
+			current.Deployables = append(current.Deployables, name)
+		}
+	}
 	return k.SaveTeardown(ctx, route, *current)
 }
 
 // recordedHooks reports whether teardown runs the hooks as recorded in the marker. In production the marker can name a
 // commit whose images were never published, and the checkout can be another commit.
 func recordedHooks(cfg config.Config, route string, marker *kube.Lifecycle) bool {
-	return cfg.Mode == config.ModeProduction && headlessReady(route, marker) == nil
+	return marker != nil && cfg.Mode == config.ModeProduction && headlessReady(route, marker) == nil
 }
 
 func teardown(ctx context.Context, k kube.Client, cfg config.Config, owner, route string, w io.Writer) error {
