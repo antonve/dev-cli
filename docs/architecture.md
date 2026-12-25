@@ -489,8 +489,13 @@ Overlays keep the template's command, arguments, probes, resources and
 security context. Only the image, labels and annotations change. There is no
 supervisor, sync, expiry renewal or HMR. `up` waits for every rollout and
 route, prints the route, commit, digests, branch URLs and expiry, then exits.
-Expiry is startup time plus `ttl`; rerun `up` to extend it. Teardown uses the
-same hooks as development. `dev doctor` also checks the namespace labels and
+Expiry is startup time plus `ttl`; rerun `up` to extend it.
+
+Teardown runs the hooks and Jobs recorded by the last deploy that published
+its images, and publishes nothing itself. It also removes that deploy's
+recorded dependencies and namespaces, besides the config's. A deploy that
+fails before that leaves the previous record, hooks and deployables in place. If there is none, no hook has run and
+teardown has none to undo. `dev doctor` also checks the namespace labels and
 Docker.
 
 ## Local process and cleanup
