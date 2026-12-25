@@ -33,6 +33,17 @@ type Loop struct {
 // Snapshot fingerprints a deployable's source and dependency files.
 type Snapshot struct{ sources, dependencies string }
 
+// Unsettled clears what changed since before, so Watch syncs it: the pod may have either version.
+func (s Snapshot) Unsettled(before Snapshot) Snapshot {
+	if s.sources != before.sources {
+		s.sources = ""
+	}
+	if s.dependencies != before.dependencies {
+		s.dependencies = ""
+	}
+	return s
+}
+
 func (l Loop) Snapshot(d config.Deployable) (Snapshot, error) {
 	var hashes [2]string
 	for i, roots := range [][]string{d.SourceRoots, d.DependencyPaths} {

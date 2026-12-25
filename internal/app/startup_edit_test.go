@@ -20,14 +20,16 @@ import (
 // startupRunner has one running pod and counts how often the CLI brings it the current sources.
 type startupRunner struct {
 	*certificateRunner
-	builds, installs  atomic.Int32
-	delivered, onPush func()
+	builds, installs, listings     atomic.Int32
+	delivered, onPush, onFirstSync func()
+	synced                         bool
 }
 
 func (r *startupRunner) Run(ctx context.Context, command string, args []string, in io.Reader) ([]byte, error) {
 	joined := strings.Join(args, " ")
 	switch {
 	case command == "git" && strings.Contains(joined, "ls-files -co"):
+		r.listings.Add(1)
 		return []byte("change.txt\x00"), nil
 	case command == "bazel" && args[0] == "run" && strings.Contains(joined, "//:push"):
 		r.onPush()
@@ -37,6 +39,11 @@ func (r *startupRunner) Run(ctx context.Context, command string, args []string, 
 		return nil, errors.New("build boundary")
 	case command == "kubectl" && strings.Contains(joined, "get pods"):
 		return []byte(`{"items":[{"metadata":{"name":"pod","uid":"stable"},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"name":"app","restartCount":0}]}}]}`), nil
+	case command == "kubectl" && strings.Contains(joined, "dev-cli-synced-files") && !r.synced:
+		r.synced = true
+		if r.onFirstSync != nil {
+			r.onFirstSync()
+		}
 	case command == "kubectl" && strings.Contains(joined, "install-frozen"):
 		if r.installs.Add(1) == 2 {
 			r.delivered()
@@ -53,8 +60,12 @@ func TestUpSyncsFilesSavedDuringStartup(t *testing.T) {
 		"worker":   `"buildTarget":"//:api","readinessPath":"/readyz"`,
 		"frontend": `"devCommand":["serve"],"syncPaths":["change.txt"],"dependencyPaths":["change.txt"],"dependencyCommand":["install-frozen"]`,
 	} {
-		// "undone" saves while the image is built and restores the original after the pod got the edit.
-		for _, edit := range []string{"building", "saved", "undone", "none"} {
+		// "undone" saves while the image is built and restores the original after the pod got the edit, "first sync"
+		// does the same around a frontend's first sync.
+		for _, edit := range []string{"building", "saved", "undone", "first sync", "none"} {
+			if kind != "frontend" && edit == "first sync" {
+				continue
+			}
 			if kind == "worker" && edit != "building" {
 				continue // the gateway, where the other edits happen, has no route to a worker
 			}
@@ -82,7 +93,7 @@ func TestUpSyncsFilesSavedDuringStartup(t *testing.T) {
 					switch edit {
 					case "saved":
 						_ = os.WriteFile("change.txt", []byte("saved during startup"), 0600)
-					case "undone":
+					case "undone", "first sync":
 						_ = os.WriteFile("change.txt", []byte("original"), 0600)
 					}
 					w.Header().Set("X-Dev-Backend", overlay)
@@ -94,6 +105,11 @@ func TestUpSyncsFilesSavedDuringStartup(t *testing.T) {
 				r.onPush = func() {
 					if edit == "undone" || edit == "building" {
 						_ = os.WriteFile("change.txt", []byte("saved during the build"), 0600)
+					}
+				}
+				r.onFirstSync = func() {
+					if edit == "first sync" {
+						_ = os.WriteFile("change.txt", []byte("saved during the first sync"), 0600)
 					}
 				}
 				var out bytes.Buffer
@@ -134,5 +150,8 @@ func TestUpWithoutWatchIgnoresUnreadableSources(t *testing.T) {
 	var out bytes.Buffer
 	if err := run(context.Background(), []string{"up", "--config", "config.json", "--owner", "alice", "--no-watch"}, &out, &out, r); err != nil {
 		t.Fatalf("up: %v\n%s", err, out.String())
+	}
+	if n := r.listings.Load(); n > 0 { // root reads the file anyway
+		t.Fatalf("up --no-watch listed the sources %d times", n)
 	}
 }
