@@ -710,17 +710,9 @@ func teardownRoute(ctx context.Context, k kube.Client, cfg *config.Config, owner
 // cleanup tears down every expired route, also after one of them fails, and returns the failures together. With a
 // protectedRoute, the caller's own route, a failure on any other route is only a warning.
 func cleanup(ctx context.Context, k kube.Client, cfg config.Config, now time.Time, hooks bool, w io.Writer, protectedRoute ...string) (int, error) {
-	expiries := map[string]time.Time{}
-	for _, namespace := range cfg.Namespaces {
-		routes, err := k.In(namespace).Cleanup(ctx, now)
-		if err != nil {
-			return 0, err
-		}
-		for route, expiry := range routes {
-			if expiry.After(expiries[route]) {
-				expiries[route] = expiry
-			}
-		}
+	expiries, err := routeExpiries(ctx, k, cfg, now)
+	if err != nil {
+		return 0, err
 	}
 	routes := make([]string, 0, len(expiries))
 	for route, expiry := range expiries {
@@ -732,7 +724,7 @@ func cleanup(ctx context.Context, k kube.Client, cfg config.Config, now time.Tim
 	removed := 0
 	var failures []error
 	for _, route := range routes {
-		done, err := cleanupRoute(ctx, k, cfg, route, hooks, w, len(protectedRoute) > 0 && protectedRoute[0] == route)
+		done, err := cleanupRoute(ctx, k, cfg, route, now, hooks, w, len(protectedRoute) > 0 && protectedRoute[0] == route)
 		if done {
 			removed++
 		}
@@ -752,8 +744,33 @@ func cleanup(ctx context.Context, k kube.Client, cfg config.Config, now time.Tim
 	return removed, errors.Join(failures...)
 }
 
-// cleanupRoute reports whether it removed the expired route.
-func cleanupRoute(ctx context.Context, k kube.Client, cfg config.Config, route string, hooks bool, w io.Writer, own bool) (bool, error) {
+// routeExpiries returns the latest expiry seen for each route.
+func routeExpiries(ctx context.Context, k kube.Client, cfg config.Config, now time.Time) (map[string]time.Time, error) {
+	expiries := map[string]time.Time{}
+	for _, namespace := range cfg.Namespaces {
+		routes, err := k.In(namespace).Cleanup(ctx, now)
+		if err != nil {
+			return nil, err
+		}
+		for route, expiry := range routes {
+			if expiry.After(expiries[route]) {
+				expiries[route] = expiry
+			}
+		}
+	}
+	return expiries, nil
+}
+
+// cleanupRoute reports whether it removed the expired route. It reads the expiry again, because tearing down the
+// routes before this one can take minutes, in which its owner may have renewed it.
+func cleanupRoute(ctx context.Context, k kube.Client, cfg config.Config, route string, now time.Time, hooks bool, w io.Writer, own bool) (bool, error) {
+	expiries, err := routeExpiries(ctx, k, cfg, now)
+	if err != nil {
+		return false, err
+	}
+	if !now.After(expiries[route]) {
+		return false, nil
+	}
 	marker, err := k.ReadLifecycle(ctx, route)
 	if err != nil {
 		return false, err

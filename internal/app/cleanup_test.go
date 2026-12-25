@@ -3,6 +3,7 @@ package app
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 // expiredRoutes leaves an expired route of alice, whose teardown fails, sorted before an expired route of bob.
@@ -66,5 +67,29 @@ func TestUpStopsWhenItsOwnExpiredRouteFailsTeardown(t *testing.T) {
 	}
 	if eventIndex(r.events, "overlay") >= 0 {
 		t.Fatalf("up deployed over its own failed teardown: %v", r.events)
+	}
+}
+
+// A route renewed while an earlier one was failing its teardown is live again.
+func TestCleanupKeepsARouteRenewedMeanwhile(t *testing.T) {
+	for name, args := range map[string][]string{
+		"checkout": {"cleanup", "--config", "config.json", "--owner", "carol"},
+		"headless": {"cleanup", "--headless", "--namespace", "ns"},
+		"up":       {"up", "--config", "config.json", "--owner", "carol", "--no-watch"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, alice, bob := expiredRoutes(t)
+			r.onFail = func() {
+				editMarker(t, r, bob, func(o map[string]any) {
+					o["metadata"].(map[string]any)["annotations"].(map[string]any)["dev-cli.io/expires-at"] = time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+				})
+			}
+			if out, err := headless(r, args...); !strings.Contains(out+err.Error(), alice) {
+				t.Fatalf("the failing route was not tried: %v\n%s", err, out)
+			}
+			if len(r.objects[markerKey(bob)]) == 0 {
+				t.Fatalf("renewed route was torn down: %v", r.events)
+			}
+		})
 	}
 }

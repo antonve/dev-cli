@@ -27,6 +27,7 @@ type lifecycleRunner struct {
 	events      []string
 	failTask    string
 	failOwner   string // limits failTask to one owner's Jobs
+	onFail      func()
 	failWait    bool
 	stopOverlay bool
 	expiry      string
@@ -145,6 +146,9 @@ func (r *lifecycleRunner) Run(_ context.Context, command string, args []string, 
 			condition := "Complete"
 			if task == r.failTask && (r.failOwner == "" || owner == r.failOwner) {
 				condition = "Failed"
+				if r.onFail != nil {
+					r.onFail()
+				}
 			}
 			obj["status"] = map[string]any{"conditions": []any{map[string]any{"type": condition, "status": "True"}}}
 		}

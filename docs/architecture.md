@@ -514,7 +514,8 @@ for a route. Expired routes with a marker get the full
 A route that fails its teardown never keeps the others from being removed.
 `dev cleanup` tries them all and then fails with every error. `dev up` prints
 a warning for each other route that failed and continues; it stops only when
-its own expired route can't be torn down.
+the teardown of its own expired route fails. Each route's expiry is read again
+right before its teardown, so a route renewed in the meantime stays.
 
 `dev cleanup --headless` removes expired routes from their markers alone; see
 [headless teardown](#headless-teardown).

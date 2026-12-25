@@ -134,6 +134,10 @@ func cleanupRouteHeadless(ctx context.Context, k kube.Client, route string, expi
 		fmt.Fprintf(w, "warning: %v\n", err)
 		return false, nil
 	}
+	// The route may have been renewed while the ones before it were torn down.
+	if marker.Expiry.After(expiry) {
+		expiry = marker.Expiry
+	}
 	// A live overlay in a workload namespace keeps the route alive.
 	for _, namespace := range marker.Teardown.Namespaces {
 		found, err := expiries(namespace)
