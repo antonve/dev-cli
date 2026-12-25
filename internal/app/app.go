@@ -324,7 +324,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, r execx.R
 		resolvedImages := make(map[string]string, len(ds))
 		for _, d := range ds {
 			affected[d.Name] = true
-			snapshot := !production && !noWatch && d.Kind == "backend"
+			snapshot := !production && !noWatch && d.Kind != "frontend"
 			var before syncer.Snapshot
 			if snapshot {
 				if before, err = loop.Snapshot(d); err != nil {

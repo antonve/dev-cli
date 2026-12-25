@@ -50,10 +50,14 @@ func (r *startupRunner) Run(ctx context.Context, command string, args []string, 
 func TestUpSyncsFilesSavedDuringStartup(t *testing.T) {
 	for kind, fields := range map[string]string{
 		"backend":  `"buildTarget":"//:api","readinessPath":"/readyz"`,
+		"worker":   `"buildTarget":"//:api","readinessPath":"/readyz"`,
 		"frontend": `"devCommand":["serve"],"syncPaths":["change.txt"],"dependencyPaths":["change.txt"],"dependencyCommand":["install-frozen"]`,
 	} {
 		// "undone" saves while the image is built and restores the original after the pod got the edit.
-		for _, edit := range []string{"saved", "undone", "none"} {
+		for _, edit := range []string{"building", "saved", "undone", "none"} {
+			if kind == "worker" && edit != "building" {
+				continue // the gateway, where the other edits happen, has no route to a worker
+			}
 			t.Run(kind+" "+edit, func(t *testing.T) {
 				base, cfg, _ := lifecycleFixture(t)
 				cfg.Hooks = config.Hooks{}
@@ -61,7 +65,12 @@ func TestUpSyncsFilesSavedDuringStartup(t *testing.T) {
 				serveRegistry(t, &cfg)
 				b, _ := json.Marshal(cfg)
 				metadata := `{"name":"api","kind":"` + kind + `","containerPath":"/app/api","imageName":"api","pushTarget":"//:push",` +
-					`"publicPath":"/","port":8000,"sourceRoots":["change.txt"],` + fields + `}`
+					`PUBLIC"port":8000,"sourceRoots":["change.txt"],` + fields + `}`
+				public := `"publicPath":"/",`
+				if kind == "worker" {
+					public = ""
+				}
+				metadata = strings.Replace(metadata, "PUBLIC", public, 1)
 				for name, body := range map[string]string{"config.json": string(b), "metadata.json": metadata, "change.txt": "original"} {
 					if err := os.WriteFile(name, []byte(body), 0600); err != nil {
 						t.Fatal(err)
@@ -83,7 +92,7 @@ func TestUpSyncsFilesSavedDuringStartup(t *testing.T) {
 				defer cancel()
 				r := &startupRunner{certificateRunner: &certificateRunner{lifecycleRunner: base}, delivered: cancel}
 				r.onPush = func() {
-					if edit == "undone" {
+					if edit == "undone" || edit == "building" {
 						_ = os.WriteFile("change.txt", []byte("saved during the build"), 0600)
 					}
 				}
@@ -94,8 +103,8 @@ func TestUpSyncsFilesSavedDuringStartup(t *testing.T) {
 				if !strings.Contains(out.String(), "live sync active") {
 					t.Fatalf("live sync never started: %s", out.String())
 				}
-				want := map[string][2]int32{"backend": {1, 0}, "frontend": {0, 2}}[kind]
-				if edit == "none" {
+				want := map[string][2]int32{"backend": {1, 0}, "worker": {1, 0}, "frontend": {0, 2}}[kind]
+				if edit == "none" || edit == "building" && kind == "frontend" { // its first sync brings the edit
 					want = map[string][2]int32{"backend": {0, 0}, "frontend": {0, 1}}[kind]
 				}
 				if got := [2]int32{r.builds.Load(), r.installs.Load()}; got != want {

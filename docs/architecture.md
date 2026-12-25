@@ -293,7 +293,7 @@ Startup order:
 5. Publish images.
 6. For each deployable, run `beforeStart`, then create its overlay.
 7. Set up routing, do the first sync, and start watching. Watching starts from
-   the files the backend image was built from and the frontend's first sync, so
+   the files the image was built from, or for a frontend its first sync, so
    a file saved during startup is synced too.
 
 A failed hook stops everything after it. Expiry renewal starts once the
