@@ -707,6 +707,8 @@ func teardownRoute(ctx context.Context, k kube.Client, cfg *config.Config, owner
 	return nil
 }
 
+// cleanup tears down every expired route, also after one of them fails, and returns the failures together. With a
+// protectedRoute, the caller's own route, a failure on any other route is only a warning.
 func cleanup(ctx context.Context, k kube.Client, cfg config.Config, now time.Time, hooks bool, w io.Writer, protectedRoute ...string) (int, error) {
 	expiries := map[string]time.Time{}
 	for _, namespace := range cfg.Namespaces {
@@ -728,52 +730,67 @@ func cleanup(ctx context.Context, k kube.Client, cfg config.Config, now time.Tim
 	}
 	sort.Strings(routes)
 	removed := 0
+	var failures []error
 	for _, route := range routes {
-		marker, err := k.ReadLifecycle(ctx, route)
-		if err != nil {
-			return removed, err
+		done, err := cleanupRoute(ctx, k, cfg, route, hooks, w, len(protectedRoute) > 0 && protectedRoute[0] == route)
+		if done {
+			removed++
 		}
-		if marker != nil {
-			if !hooks {
-				continue
-			}
-			missing := ""
-			for _, name := range marker.Hooks.TaskNames() {
-				if _, ok := cfg.Task(name); !ok {
-					missing = name
-					break
-				}
-			}
-			if missing != "" {
-				fmt.Fprintf(w, "warning: route %s teardown skipped: recorded task %q is missing from config\n", route, missing)
-				continue
-			}
-			if marker.Checkout != "" {
-				root, err := os.Getwd()
-				if err != nil {
-					return removed, err
-				}
-				protected := len(protectedRoute) > 0 && protectedRoute[0] == route && marker.Checkout == root
-				if !protected {
-					if _, err := localstate.New(marker.Checkout, route).Stop(); err != nil {
-						return removed, fmt.Errorf("stop local loop for route %s: %w", route, err)
-					}
-				}
-			}
-			if err := teardown(ctx, k, cfg, marker.Owner, route, w); err != nil {
-				return removed, err
-			}
-		} else {
-			for _, namespace := range cfg.Namespaces {
-				sel := kube.ManagedLabel + "=dev-cli," + kube.RouteLabel + "=" + route
-				if _, err := k.In(namespace).RunKubectl(ctx, []string{"delete", "deployment,service,configmap,httproute,backends.gateway.envoyproxy.io,backendtrafficpolicies.gateway.envoyproxy.io", "-l", sel, "--ignore-not-found=true", "--cascade=foreground", "--wait=true", "--timeout=120s"}, nil); err != nil {
-					return removed, err
-				}
-			}
+		if err == nil {
+			continue
 		}
-		removed++
+		err = fmt.Errorf("clean up expired route %s: %w", route, err)
+		if ctx.Err() == nil && len(protectedRoute) > 0 && protectedRoute[0] != route {
+			fmt.Fprintf(w, "warning: %v\n", err)
+			continue
+		}
+		failures = append(failures, err)
+		if ctx.Err() != nil {
+			break
+		}
 	}
-	return removed, nil
+	return removed, errors.Join(failures...)
+}
+
+// cleanupRoute reports whether it removed the expired route.
+func cleanupRoute(ctx context.Context, k kube.Client, cfg config.Config, route string, hooks bool, w io.Writer, own bool) (bool, error) {
+	marker, err := k.ReadLifecycle(ctx, route)
+	if err != nil {
+		return false, err
+	}
+	if marker == nil {
+		for _, namespace := range cfg.Namespaces {
+			sel := kube.ManagedLabel + "=dev-cli," + kube.RouteLabel + "=" + route
+			if _, err := k.In(namespace).RunKubectl(ctx, []string{"delete", "deployment,service,configmap,httproute,backends.gateway.envoyproxy.io,backendtrafficpolicies.gateway.envoyproxy.io", "-l", sel, "--ignore-not-found=true", "--cascade=foreground", "--wait=true", "--timeout=120s"}, nil); err != nil {
+				return false, err
+			}
+		}
+		return true, nil
+	}
+	if !hooks {
+		return false, nil
+	}
+	for _, name := range marker.Hooks.TaskNames() {
+		if _, ok := cfg.Task(name); !ok {
+			fmt.Fprintf(w, "warning: route %s teardown skipped: recorded task %q is missing from config\n", route, name)
+			return false, nil
+		}
+	}
+	if marker.Checkout != "" {
+		root, err := os.Getwd()
+		if err != nil {
+			return false, err
+		}
+		if !own || marker.Checkout != root {
+			if _, err := localstate.New(marker.Checkout, route).Stop(); err != nil {
+				return false, fmt.Errorf("stop local loop: %w", err)
+			}
+		}
+	}
+	if err := teardown(ctx, k, cfg, marker.Owner, route, w); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 type lockedWriter struct {

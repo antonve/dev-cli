@@ -26,6 +26,7 @@ type lifecycleRunner struct {
 	objects     map[string][]byte
 	events      []string
 	failTask    string
+	failOwner   string // limits failTask to one owner's Jobs
 	failWait    bool
 	stopOverlay bool
 	expiry      string
@@ -142,7 +143,7 @@ func (r *lifecycleRunner) Run(_ context.Context, command string, args []string, 
 			owner := meta["labels"].(map[string]any)[kube.OwnerLabel].(string)
 			r.events = append(r.events, "job:"+task+":"+owner)
 			condition := "Complete"
-			if task == r.failTask {
+			if task == r.failTask && (r.failOwner == "" || owner == r.failOwner) {
 				condition = "Failed"
 			}
 			obj["status"] = map[string]any{"conditions": []any{map[string]any{"type": condition, "status": "True"}}}

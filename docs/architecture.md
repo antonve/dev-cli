@@ -511,6 +511,11 @@ by a deleted Deployment are still found, and it uses the latest expiry seen
 for a route. Expired routes with a marker get the full
 [teardown](#lifecycle-hooks) under their original owner.
 
+A route that fails its teardown never keeps the others from being removed.
+`dev cleanup` tries them all and then fails with every error. `dev up` prints
+a warning for each other route that failed and continues; it stops only when
+its own expired route can't be torn down.
+
 `dev cleanup --headless` removes expired routes from their markers alone; see
 [headless teardown](#headless-teardown).
 
