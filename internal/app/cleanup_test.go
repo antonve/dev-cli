@@ -93,3 +93,41 @@ func TestCleanupKeepsARouteRenewedMeanwhile(t *testing.T) {
 		})
 	}
 }
+
+// While an earlier route fails its teardown, another one comes back to life through its overlay alone, or is removed
+// by someone else. Cleanup must leave it alone and not count it.
+func TestCleanupRereadsOverlaysBeforeEachRoute(t *testing.T) {
+	for _, change := range []string{"overlay renewed", "removed meanwhile"} {
+		for name, args := range map[string][]string{
+			"checkout": {"cleanup", "--config", "config.json", "--owner", "carol"},
+			"headless": {"cleanup", "--headless", "--namespace", "ns"},
+		} {
+			t.Run(change+" "+name, func(t *testing.T) {
+				r, _, bob := expiredRoutes(t)
+				r.onFail = func() {
+					for key := range r.objects {
+						if strings.Contains(key, bob) && (change == "removed meanwhile" || key != markerKey(bob)) {
+							delete(r.objects, key)
+						}
+					}
+					if change == "overlay renewed" {
+						r.objects["ns/deployment/worker-"+bob] = []byte(`{"metadata":{"name":"worker-` + bob + `","labels":{"dev-cli.io/service":"worker","dev-cli.io/route":"` + bob + `","dev-cli.io/managed-by":"dev-cli"},"annotations":{"dev-cli.io/expires-at":"` + time.Now().Add(time.Hour).UTC().Format(time.RFC3339) + `"}}}`)
+					}
+				}
+				r.kubectl = nil
+				out, _ := headless(r, args...)
+				if change == "overlay renewed" && len(r.objects["ns/deployment/worker-"+bob]) == 0 {
+					t.Fatalf("renewed route was torn down: %v", r.events)
+				}
+				for _, call := range r.kubectl {
+					if strings.Contains(call, " delete ") && strings.Contains(call, bob) {
+						t.Fatalf("cleanup deleted for %s after it was gone: %s", bob, call)
+					}
+				}
+				if !strings.Contains(out, "removed 0 expired route(s)") {
+					t.Fatalf("count includes a route that wasn't removed: %s", out)
+				}
+			})
+		}
+	}
+}
