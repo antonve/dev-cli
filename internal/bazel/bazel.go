@@ -96,7 +96,8 @@ func (b Bazel) Metadata(ctx context.Context, query string, changed []string) ([]
 		unknown := false
 		for _, p := range changed {
 			if l, ok := byPath[filepath.ToSlash(p)]; ok {
-				labels = append(labels, l)
+				// Unquoted, the query language would split a name such as {-$page}.tsx at its braces.
+				labels = append(labels, `"`+l+`"`)
 			} else {
 				unknown = true
 			}
