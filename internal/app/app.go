@@ -285,7 +285,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, r execx.R
 		if err := k.WriteLifecycle(ctx, lifecycle, branch, rev, c.base, merge, route, expiry); err != nil {
 			return err
 		}
-		loop := syncer.Loop{Bazel: bz, Kube: k, Config: cfg, Root: root, Route: route, TTL: ttl, KnownFiles: map[string]map[string]bool{}}
+		loop := syncer.Loop{Bazel: bz, Kube: k, Config: cfg, Root: root, Route: route, TTL: ttl, KnownFiles: map[string]map[string]bool{}, Snapshots: map[string]syncer.Snapshot{}}
 		if !production {
 			// Production expiry is fixed at startup; rerunning up renews it.
 			stopHeartbeat, heartbeatErrors := loop.StartHeartbeat(ctx, ds)
@@ -324,10 +324,24 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, r execx.R
 		resolvedImages := make(map[string]string, len(ds))
 		for _, d := range ds {
 			affected[d.Name] = true
+			snapshot := !production && !noWatch && d.Kind != "frontend"
+			var before syncer.Snapshot
+			if snapshot {
+				if before, err = loop.Snapshot(d); err != nil {
+					return err
+				}
+			}
 			imageName, pushTarget := d.Image(cfg.Mode)
 			resolved, err := publish(ctx, bz, cfg, imageName, pushTarget, route+"-"+shortRevision(rev), stdout)
 			if err != nil {
 				return err
+			}
+			if snapshot {
+				after, err := loop.Snapshot(d)
+				if err != nil {
+					return err
+				}
+				loop.Snapshots[d.Name] = after.Unsettled(before)
 			}
 			resolvedImages[d.Name] = resolved
 			fmt.Fprintf(stdout, "resolved %s to %s\n", d.Name, resolved)
@@ -366,9 +380,23 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, r execx.R
 		}
 		for _, d := range ds {
 			if !production {
+				snapshot := d.Kind == "frontend" && !noWatch
+				var before syncer.Snapshot
+				if snapshot {
+					if before, err = loop.Snapshot(d); err != nil {
+						return err
+					}
+				}
 				if err := loop.Initial(ctx, d); err != nil {
 					_ = k.In(d.WorkloadNamespace(cfg)).RecordSync(ctx, route, d.Name, err)
 					return err
+				}
+				if snapshot {
+					after, err := loop.Snapshot(d)
+					if err != nil {
+						return err
+					}
+					loop.Snapshots[d.Name] = after.Unsettled(before)
 				}
 				if d.Kind == "frontend" {
 					if err := k.In(d.WorkloadNamespace(cfg)).WaitOverlay(ctx, d, route); err != nil {
