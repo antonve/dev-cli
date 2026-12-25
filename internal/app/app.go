@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -288,6 +289,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, r execx.R
 			// This deploy's hooks replace the previous deploy's, or none, together with their record: until then
 			// they haven't run, and teardown could not get their images.
 			lifecycle.Hooks = previous.Hooks
+			for _, name := range previous.Deployables {
+				if !slices.Contains(lifecycle.Deployables, name) {
+					lifecycle.Deployables = append(lifecycle.Deployables, name)
+				}
+			}
 		}
 		if err := k.WriteLifecycle(ctx, lifecycle, branch, rev, c.base, merge, route, expiry); err != nil {
 			return err
@@ -620,9 +626,17 @@ func teardownRoute(ctx context.Context, k kube.Client, cfg *config.Config, owner
 	var removeDependencies func() error
 	if cfg != nil {
 		namespaces = cfg.Namespaces
+		recorded := recordedHooks(*cfg, route, marker)
+		if recorded {
+			for _, namespace := range marker.Teardown.Namespaces {
+				if !slices.Contains(namespaces, namespace) {
+					namespaces = append(slices.Clone(namespaces), namespace)
+				}
+			}
+		}
 		bz := bazel.New(k.Run, cfg.BazelArgs)
 		runTasks = func(tasks []string) error {
-			if recordedHooks(*cfg, route, marker) {
+			if recorded {
 				return runRecordedHooks(ctx, k, *marker.Teardown, tasks, marker.Revision, owner, route, w)
 			}
 			return runHooks(ctx, k, bz, *cfg, tasks, marker.Revision, owner, route, w)
@@ -631,6 +645,13 @@ func teardownRoute(ctx context.Context, k kube.Client, cfg *config.Config, owner
 			for _, dependency := range cfg.Dependencies {
 				if err := k.RemoveDependency(ctx, dependency, owner, route); err != nil {
 					return err
+				}
+			}
+			if recorded {
+				for _, dependency := range marker.Teardown.Dependencies {
+					if err := k.RemoveRecorded(ctx, dependency, owner, route); err != nil {
+						return err
+					}
 				}
 			}
 			return nil
