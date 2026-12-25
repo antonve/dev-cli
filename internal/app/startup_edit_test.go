@@ -1,0 +1,96 @@
+package app
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/antonve/dev-cli/internal/config"
+	"github.com/antonve/dev-cli/internal/naming"
+)
+
+// startupRunner has one running pod and counts how often the CLI brings it the current sources.
+type startupRunner struct {
+	*certificateRunner
+	builds, installs atomic.Int32
+	delivered        func()
+}
+
+func (r *startupRunner) Run(ctx context.Context, command string, args []string, in io.Reader) ([]byte, error) {
+	joined := strings.Join(args, " ")
+	switch {
+	case command == "git" && strings.Contains(joined, "ls-files -co"):
+		return []byte("change.txt\x00"), nil
+	case command == "bazel" && args[0] == "build" && strings.Contains(joined, "//:api"):
+		r.builds.Add(1)
+		r.delivered()
+		return nil, errors.New("build boundary")
+	case command == "kubectl" && strings.Contains(joined, "get pods"):
+		return []byte(`{"items":[{"metadata":{"name":"pod","uid":"stable"},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"name":"app","restartCount":0}]}}]}`), nil
+	case command == "kubectl" && strings.Contains(joined, "install-frozen"):
+		if r.installs.Add(1) == 2 {
+			r.delivered()
+		}
+		return nil, nil
+	}
+	return r.certificateRunner.Run(ctx, command, args, in)
+}
+
+// A file saved after the image was built or first synced, and before live sync starts, must still reach the pod.
+func TestUpSyncsFilesSavedDuringStartup(t *testing.T) {
+	for kind, fields := range map[string]string{
+		"backend":  `"buildTarget":"//:api","readinessPath":"/readyz"`,
+		"frontend": `"devCommand":["serve"],"syncPaths":["change.txt"],"dependencyPaths":["change.txt"],"dependencyCommand":["install-frozen"]`,
+	} {
+		for _, edit := range []bool{true, false} {
+			t.Run(kind+map[bool]string{true: " edited", false: " untouched"}[edit], func(t *testing.T) {
+				base, cfg, _ := lifecycleFixture(t)
+				cfg.Hooks = config.Hooks{}
+				cfg.IngressHost = "app.dev.lab"
+				serveRegistry(t, &cfg)
+				b, _ := json.Marshal(cfg)
+				metadata := `{"name":"api","kind":"` + kind + `","containerPath":"/app/api","imageName":"api","pushTarget":"//:push",` +
+					`"publicPath":"/","port":8000,"sourceRoots":["change.txt"],` + fields + `}`
+				for name, body := range map[string]string{"config.json": string(b), "metadata.json": metadata, "change.txt": "original"} {
+					if err := os.WriteFile(name, []byte(body), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				overlay := naming.Resource("api", naming.RouteKey("alice", "feature/hooks")) + ".ns.svc.cluster.local"
+				previous := gateway
+				gateway = testWaiter(gatewayServer(t, func(w http.ResponseWriter, _ *http.Request) {
+					if edit {
+						_ = os.WriteFile("change.txt", []byte("saved during startup"), 0600)
+					}
+					w.Header().Set("X-Dev-Backend", overlay)
+				}))
+				t.Cleanup(func() { gateway = previous })
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				r := &startupRunner{certificateRunner: &certificateRunner{lifecycleRunner: base}, delivered: cancel}
+				var out bytes.Buffer
+				if err := run(ctx, []string{"up", "--config", "config.json", "--owner", "alice"}, &out, &out, r); err != nil {
+					t.Fatalf("up: %v\n%s", err, out.String())
+				}
+				if !strings.Contains(out.String(), "live sync active") {
+					t.Fatalf("live sync never started: %s", out.String())
+				}
+				want := map[string][2]int32{"backend": {1, 0}, "frontend": {0, 2}}[kind]
+				if !edit {
+					want = map[string][2]int32{"backend": {0, 0}, "frontend": {0, 1}}[kind]
+				}
+				if got := [2]int32{r.builds.Load(), r.installs.Load()}; got != want {
+					t.Fatalf("builds and installs = %v, want %v\n%s", got, want, out.String())
+				}
+			})
+		}
+	}
+}

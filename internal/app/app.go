@@ -285,7 +285,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, r execx.R
 		if err := k.WriteLifecycle(ctx, lifecycle, branch, rev, c.base, merge, route, expiry); err != nil {
 			return err
 		}
-		loop := syncer.Loop{Bazel: bz, Kube: k, Config: cfg, Root: root, Route: route, TTL: ttl, KnownFiles: map[string]map[string]bool{}}
+		loop := syncer.Loop{Bazel: bz, Kube: k, Config: cfg, Root: root, Route: route, TTL: ttl, KnownFiles: map[string]map[string]bool{}, Snapshots: map[string]syncer.Snapshot{}}
 		if !production {
 			// Production expiry is fixed at startup; rerunning up renews it.
 			stopHeartbeat, heartbeatErrors := loop.StartHeartbeat(ctx, ds)
@@ -324,6 +324,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, r execx.R
 		resolvedImages := make(map[string]string, len(ds))
 		for _, d := range ds {
 			affected[d.Name] = true
+			if !production {
+				if loop.Snapshots[d.Name], err = loop.Snapshot(d); err != nil {
+					return err
+				}
+			}
 			imageName, pushTarget := d.Image(cfg.Mode)
 			resolved, err := publish(ctx, bz, cfg, imageName, pushTarget, route+"-"+shortRevision(rev), stdout)
 			if err != nil {

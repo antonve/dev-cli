@@ -26,6 +26,25 @@ type Loop struct {
 	TTL             time.Duration
 	KnownFiles      map[string]map[string]bool
 	HeartbeatErrors <-chan string
+	// Snapshots holds the files each deployable's image was built from. Watch syncs anything saved since.
+	Snapshots map[string]Snapshot
+}
+
+// Snapshot fingerprints a deployable's source and dependency files.
+type Snapshot struct{ sources, dependencies string }
+
+func (l Loop) Snapshot(d config.Deployable) (Snapshot, error) {
+	var hashes [2]string
+	for i, roots := range [][]string{d.SourceRoots, d.DependencyPaths} {
+		paths, err := files(l.Bazel.Run, l.Root, roots, d.SyncExcludes)
+		if err != nil {
+			return Snapshot{}, err
+		}
+		if hashes[i], err = fingerprint(paths); err != nil {
+			return Snapshot{}, err
+		}
+	}
+	return Snapshot{sources: hashes[0], dependencies: hashes[1]}, nil
 }
 
 func (l Loop) podRuntime(ctx context.Context, d config.Deployable) (string, string, error) {
@@ -229,27 +248,18 @@ func (l Loop) Watch(ctx context.Context, ds []config.Deployable, report func(str
 	}
 	states := make([]state, 0, len(ds))
 	for _, d := range ds {
-		ps, err := files(l.Bazel.Run, l.Root, d.SourceRoots, d.SyncExcludes)
-		if err != nil {
-			return err
-		}
-		h, err := fingerprint(ps)
-		if err != nil {
-			return err
+		started, ok := l.Snapshots[d.Name]
+		if !ok {
+			var err error
+			if started, err = l.Snapshot(d); err != nil {
+				return err
+			}
 		}
 		_, runtime, err := l.podRuntime(ctx, d)
 		if err != nil {
 			return err
 		}
-		dependencyFiles, err := files(l.Bazel.Run, l.Root, d.DependencyPaths, d.SyncExcludes)
-		if err != nil {
-			return err
-		}
-		dependencyHash, err := fingerprint(dependencyFiles)
-		if err != nil {
-			return err
-		}
-		states = append(states, state{d: d, hash: h, runtime: runtime, dependencyHash: dependencyHash})
+		states = append(states, state{d: d, hash: started.sources, runtime: runtime, dependencyHash: started.dependencies})
 	}
 	t := time.NewTicker(300 * time.Millisecond)
 	defer t.Stop()
