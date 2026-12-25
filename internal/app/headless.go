@@ -103,39 +103,58 @@ func cleanupHeadless(ctx context.Context, k kube.Client, now time.Time, w io.Wri
 	}
 	sort.Strings(routes)
 	removed := 0
+	var failures []error
 	for _, route := range routes {
-		marker, err := k.ReadLifecycle(ctx, route)
-		if err != nil {
-			return removed, err
+		done, err := cleanupRouteHeadless(ctx, k, route, routing[route], now, expiries, w)
+		if done {
+			removed++
 		}
-		if marker == nil {
-			fmt.Fprintf(w, "warning: route %s skipped: no lifecycle marker; run dev cleanup from a checkout\n", route)
+		if err == nil {
 			continue
 		}
-		if err := headlessReady(route, marker); err != nil {
-			fmt.Fprintf(w, "warning: %v\n", err)
-			continue
+		failures = append(failures, fmt.Errorf("clean up expired route %s: %w", route, err))
+		if ctx.Err() != nil {
+			break
 		}
-		// A live overlay in a workload namespace keeps the route alive.
-		expiry := routing[route]
-		for _, namespace := range marker.Teardown.Namespaces {
-			found, err := expiries(namespace)
-			if err != nil {
-				return removed, err
-			}
-			if found[route].After(expiry) {
-				expiry = found[route]
-			}
-		}
-		if !now.After(expiry) {
-			continue
-		}
-		if err := teardownRoute(ctx, k, nil, "", route, w); err != nil {
-			return removed, err
-		}
-		removed++
 	}
-	return removed, nil
+	return removed, errors.Join(failures...)
+}
+
+// cleanupRouteHeadless reports whether it removed the route.
+func cleanupRouteHeadless(ctx context.Context, k kube.Client, route string, expiry, now time.Time, expiries func(string) (map[string]time.Time, error), w io.Writer) (bool, error) {
+	marker, err := k.ReadLifecycle(ctx, route)
+	if err != nil {
+		return false, err
+	}
+	if marker == nil {
+		fmt.Fprintf(w, "warning: route %s skipped: no lifecycle marker; run dev cleanup from a checkout\n", route)
+		return false, nil
+	}
+	if err := headlessReady(route, marker); err != nil {
+		fmt.Fprintf(w, "warning: %v\n", err)
+		return false, nil
+	}
+	// The route may have been renewed while the ones before it were torn down.
+	if marker.Expiry.After(expiry) {
+		expiry = marker.Expiry
+	}
+	// A live overlay in a workload namespace keeps the route alive.
+	for _, namespace := range marker.Teardown.Namespaces {
+		found, err := expiries(namespace)
+		if err != nil {
+			return false, err
+		}
+		if found[route].After(expiry) {
+			expiry = found[route]
+		}
+	}
+	if !now.After(expiry) {
+		return false, nil
+	}
+	if err := teardownRoute(ctx, k, nil, "", route, w); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func runRecordedHooks(ctx context.Context, k kube.Client, recorded kube.Teardown, tasks []string, revision, owner, route string, w io.Writer) error {
