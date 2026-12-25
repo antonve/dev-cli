@@ -26,7 +26,7 @@ type Loop struct {
 	TTL             time.Duration
 	KnownFiles      map[string]map[string]bool
 	HeartbeatErrors <-chan string
-	// Snapshots holds the files each deployable's image was built from. Watch syncs anything saved since.
+	// Snapshots holds the files each deployable's pod started with. Watch syncs anything saved since.
 	Snapshots map[string]Snapshot
 }
 

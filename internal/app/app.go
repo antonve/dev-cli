@@ -324,8 +324,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, r execx.R
 		resolvedImages := make(map[string]string, len(ds))
 		for _, d := range ds {
 			affected[d.Name] = true
-			if !production {
-				if loop.Snapshots[d.Name], err = loop.Snapshot(d); err != nil {
+			snapshot := !production && !noWatch && d.Kind == "backend"
+			var before syncer.Snapshot
+			if snapshot {
+				if before, err = loop.Snapshot(d); err != nil {
 					return err
 				}
 			}
@@ -333,6 +335,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, r execx.R
 			resolved, err := publish(ctx, bz, cfg, imageName, pushTarget, route+"-"+shortRevision(rev), stdout)
 			if err != nil {
 				return err
+			}
+			if snapshot {
+				after, err := loop.Snapshot(d)
+				if err != nil {
+					return err
+				}
+				// The image may hold either version after a save during the build, so sync once either way.
+				if after != before {
+					after = syncer.Snapshot{}
+				}
+				loop.Snapshots[d.Name] = after
 			}
 			resolvedImages[d.Name] = resolved
 			fmt.Fprintf(stdout, "resolved %s to %s\n", d.Name, resolved)
@@ -371,6 +384,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, r execx.R
 		}
 		for _, d := range ds {
 			if !production {
+				if d.Kind == "frontend" && !noWatch {
+					if loop.Snapshots[d.Name], err = loop.Snapshot(d); err != nil {
+						return err
+					}
+				}
 				if err := loop.Initial(ctx, d); err != nil {
 					_ = k.In(d.WorkloadNamespace(cfg)).RecordSync(ctx, route, d.Name, err)
 					return err

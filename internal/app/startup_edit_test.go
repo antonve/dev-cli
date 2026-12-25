@@ -20,8 +20,8 @@ import (
 // startupRunner has one running pod and counts how often the CLI brings it the current sources.
 type startupRunner struct {
 	*certificateRunner
-	builds, installs atomic.Int32
-	delivered        func()
+	builds, installs  atomic.Int32
+	delivered, onPush func()
 }
 
 func (r *startupRunner) Run(ctx context.Context, command string, args []string, in io.Reader) ([]byte, error) {
@@ -29,6 +29,8 @@ func (r *startupRunner) Run(ctx context.Context, command string, args []string, 
 	switch {
 	case command == "git" && strings.Contains(joined, "ls-files -co"):
 		return []byte("change.txt\x00"), nil
+	case command == "bazel" && args[0] == "run" && strings.Contains(joined, "//:push"):
+		r.onPush()
 	case command == "bazel" && args[0] == "build" && strings.Contains(joined, "//:api"):
 		r.builds.Add(1)
 		r.delivered()
@@ -50,8 +52,9 @@ func TestUpSyncsFilesSavedDuringStartup(t *testing.T) {
 		"backend":  `"buildTarget":"//:api","readinessPath":"/readyz"`,
 		"frontend": `"devCommand":["serve"],"syncPaths":["change.txt"],"dependencyPaths":["change.txt"],"dependencyCommand":["install-frozen"]`,
 	} {
-		for _, edit := range []bool{true, false} {
-			t.Run(kind+map[bool]string{true: " edited", false: " untouched"}[edit], func(t *testing.T) {
+		// "undone" saves while the image is built and restores the original after the pod got the edit.
+		for _, edit := range []string{"saved", "undone", "none"} {
+			t.Run(kind+" "+edit, func(t *testing.T) {
 				base, cfg, _ := lifecycleFixture(t)
 				cfg.Hooks = config.Hooks{}
 				cfg.IngressHost = "app.dev.lab"
@@ -67,8 +70,11 @@ func TestUpSyncsFilesSavedDuringStartup(t *testing.T) {
 				overlay := naming.Resource("api", naming.RouteKey("alice", "feature/hooks")) + ".ns.svc.cluster.local"
 				previous := gateway
 				gateway = testWaiter(gatewayServer(t, func(w http.ResponseWriter, _ *http.Request) {
-					if edit {
+					switch edit {
+					case "saved":
 						_ = os.WriteFile("change.txt", []byte("saved during startup"), 0600)
+					case "undone":
+						_ = os.WriteFile("change.txt", []byte("original"), 0600)
 					}
 					w.Header().Set("X-Dev-Backend", overlay)
 				}))
@@ -76,6 +82,11 @@ func TestUpSyncsFilesSavedDuringStartup(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				defer cancel()
 				r := &startupRunner{certificateRunner: &certificateRunner{lifecycleRunner: base}, delivered: cancel}
+				r.onPush = func() {
+					if edit == "undone" {
+						_ = os.WriteFile("change.txt", []byte("saved during the build"), 0600)
+					}
+				}
 				var out bytes.Buffer
 				if err := run(ctx, []string{"up", "--config", "config.json", "--owner", "alice"}, &out, &out, r); err != nil {
 					t.Fatalf("up: %v\n%s", err, out.String())
@@ -84,7 +95,7 @@ func TestUpSyncsFilesSavedDuringStartup(t *testing.T) {
 					t.Fatalf("live sync never started: %s", out.String())
 				}
 				want := map[string][2]int32{"backend": {1, 0}, "frontend": {0, 2}}[kind]
-				if !edit {
+				if edit == "none" {
 					want = map[string][2]int32{"backend": {0, 0}, "frontend": {0, 1}}[kind]
 				}
 				if got := [2]int32{r.builds.Load(), r.installs.Load()}; got != want {
@@ -92,5 +103,27 @@ func TestUpSyncsFilesSavedDuringStartup(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestUpWithoutWatchIgnoresUnreadableSources(t *testing.T) {
+	base, cfg, _ := lifecycleFixture(t)
+	cfg.Hooks = config.Hooks{}
+	serveRegistry(t, &cfg)
+	b, _ := json.Marshal(cfg)
+	metadata := `{"name":"api","kind":"backend","containerPath":"/app/api","imageName":"api","pushTarget":"//:push","port":8000,` +
+		`"sourceRoots":["change.txt"],"buildTarget":"//:api","readinessPath":"/readyz"}`
+	for name, body := range map[string]string{"config.json": string(b), "metadata.json": metadata} {
+		if err := os.WriteFile(name, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile("change.txt", nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	r := &startupRunner{certificateRunner: &certificateRunner{lifecycleRunner: base}, onPush: func() {}}
+	var out bytes.Buffer
+	if err := run(context.Background(), []string{"up", "--config", "config.json", "--owner", "alice", "--no-watch"}, &out, &out, r); err != nil {
+		t.Fatalf("up: %v\n%s", err, out.String())
 	}
 }
