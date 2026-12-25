@@ -121,6 +121,10 @@ type DeployableHooks struct {
 	AfterStop   []string `json:"afterStop,omitempty"`
 }
 
+func (h Hooks) Empty() bool {
+	return len(h.BeforeUp)+len(h.AfterDown)+len(h.Deployables) == 0
+}
+
 func (h Hooks) TaskNames() []string {
 	names := append(append([]string{}, h.BeforeUp...), h.AfterDown...)
 	for _, hooks := range h.Deployables {

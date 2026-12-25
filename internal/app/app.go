@@ -279,8 +279,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, r execx.R
 			deployableNames = append(deployableNames, d.Name)
 		}
 		lifecycle := kube.Lifecycle{Owner: c.owner, Checkout: root, Profile: profile, Variables: k.Variables, Hooks: cfg.Hooks, Deployables: deployableNames}
+		var previous kube.Lifecycle
 		if marker != nil {
-			lifecycle.Teardown = marker.Teardown
+			previous = *marker
+		}
+		lifecycle.Teardown = previous.Teardown
+		if production && (previous.Teardown != nil || previous.Hooks.Empty()) {
+			// This deploy's hooks replace the previous deploy's, or none, together with their record: until then
+			// they haven't run, and teardown could not get their images.
+			lifecycle.Hooks = previous.Hooks
 		}
 		if err := k.WriteLifecycle(ctx, lifecycle, branch, rev, c.base, merge, route, expiry); err != nil {
 			return err
@@ -298,7 +305,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, r execx.R
 		if err != nil {
 			return err
 		}
-		if err := saveTeardown(ctx, k, route, teardown); err != nil {
+		if err := saveTeardown(ctx, k, route, cfg.Hooks, teardown); err != nil {
 			return err
 		}
 		for _, name := range selectedDependencies {
@@ -556,7 +563,7 @@ func runHooks(ctx context.Context, k kube.Client, bz bazel.Bazel, cfg config.Con
 // saveTeardown adds the teardown record to the marker's data only. The
 // heartbeat renews the expiry annotation meanwhile, and only up writes the
 // data, so patching the data can't lose a renewal.
-func saveTeardown(ctx context.Context, k kube.Client, route string, teardown *kube.Teardown) error {
+func saveTeardown(ctx context.Context, k kube.Client, route string, hooks config.Hooks, teardown *kube.Teardown) error {
 	current, err := k.ReadLifecycle(ctx, route)
 	if err != nil {
 		return err
@@ -564,8 +571,14 @@ func saveTeardown(ctx context.Context, k kube.Client, route string, teardown *ku
 	if current == nil {
 		return fmt.Errorf("lifecycle marker for route %s disappeared during startup", route)
 	}
-	current.Teardown = teardown
+	current.Hooks, current.Teardown = hooks, teardown
 	return k.SaveTeardown(ctx, route, *current)
+}
+
+// recordedHooks reports whether teardown runs the hooks as recorded in the marker. In production the marker can name a
+// commit whose images were never published, and the checkout can be another commit.
+func recordedHooks(cfg config.Config, route string, marker *kube.Lifecycle) bool {
+	return cfg.Mode == config.ModeProduction && headlessReady(route, marker) == nil
 }
 
 func teardown(ctx context.Context, k kube.Client, cfg config.Config, owner, route string, w io.Writer) error {
@@ -595,7 +608,7 @@ func teardownRoute(ctx context.Context, k kube.Client, cfg *config.Config, owner
 			return fmt.Errorf("route %s belongs to %s", route, marker.Owner)
 		}
 	}
-	if marker != nil && cfg != nil {
+	if marker != nil && cfg != nil && !recordedHooks(*cfg, route, marker) {
 		for _, name := range marker.Hooks.TaskNames() {
 			if _, ok := cfg.Task(name); !ok {
 				return fmt.Errorf("route %s recorded task %q is missing from config", route, name)
@@ -609,6 +622,9 @@ func teardownRoute(ctx context.Context, k kube.Client, cfg *config.Config, owner
 		namespaces = cfg.Namespaces
 		bz := bazel.New(k.Run, cfg.BazelArgs)
 		runTasks = func(tasks []string) error {
+			if recordedHooks(*cfg, route, marker) {
+				return runRecordedHooks(ctx, k, *marker.Teardown, tasks, marker.Revision, owner, route, w)
+			}
 			return runHooks(ctx, k, bz, *cfg, tasks, marker.Revision, owner, route, w)
 		}
 		removeDependencies = func() error {
@@ -788,7 +804,7 @@ func cleanupRoute(ctx context.Context, k kube.Client, cfg config.Config, route s
 		return false, nil
 	}
 	for _, name := range marker.Hooks.TaskNames() {
-		if _, ok := cfg.Task(name); !ok {
+		if _, ok := cfg.Task(name); !ok && !recordedHooks(cfg, route, marker) {
 			fmt.Fprintf(w, "warning: route %s teardown skipped: recorded task %q is missing from config\n", route, name)
 			return false, nil
 		}
