@@ -25,7 +25,7 @@ const (
 	RouteLabel     = "dev-cli.io/route"
 	OwnerLabel     = "dev-cli.io/owner"
 	ServiceLabel   = "dev-cli.io/service"
-	CLIVersion     = "v0.13.0"
+	CLIVersion     = "v0.13.2"
 	ownedResources = "deployment,service,configmap,httproute,backends.gateway.envoyproxy.io,backendtrafficpolicies.gateway.envoyproxy.io,ingresses.networking.k8s.io"
 )
 
@@ -75,7 +75,8 @@ type Client struct {
 	Variables          map[string]string
 	// ManifestRoot confines manifests and workload templates; empty means the
 	// working directory, which is the repository checkout.
-	ManifestRoot string
+	ManifestRoot        string
+	certificateOwnerUID string
 }
 
 func (c Client) In(namespace string) Client { c.Namespace = namespace; return c }
@@ -481,11 +482,16 @@ func (c Client) ApplyRoutes(ctx context.Context, cfg config.Config, deployables 
 		return nil
 	}
 	if edge {
-		edgeObjects, err := c.branchEdge(ctx, cfg, owner, branch, revision, baseRef, baseRevision, route, expiry, created)
+		resources, err := c.branchEdge(ctx, cfg, owner, branch, revision, baseRef, baseRevision, route, expiry, created)
 		if err != nil {
 			return err
 		}
-		items = append(edgeObjects, items...)
+		items = append(resources.routes, items...)
+		if c.certificateOwnerUID == "" {
+			items = append([]any{resources.certificate}, items...)
+		} else if c.certificateOwnerUID != resources.markerUID {
+			return fmt.Errorf("branch %s lifecycle changed during certificate issuance", route)
+		}
 	} else if len(cfg.PublicHosts) > 0 && cfg.HostTLS != config.HostTLSGateway {
 		hosts, rules := []any{}, []any{}
 		for _, host := range cfg.PublicHosts {

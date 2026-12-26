@@ -133,6 +133,12 @@ func (r *lifecycleRunner) Run(_ context.Context, command string, args []string, 
 		kind := obj["kind"].(string)
 		name := meta["name"].(string)
 		meta["resourceVersion"] = "1"
+		if kind == "ConfigMap" && strings.HasPrefix(name, "lifecycle-") {
+			meta["uid"] = "marker-uid"
+		}
+		if kind == "Certificate" || kind == "ListenerSet" {
+			r.events = append(r.events, verb+":"+kind)
+		}
 		if kind == "Deployment" {
 			r.events = append(r.events, "overlay")
 			if r.stopOverlay {

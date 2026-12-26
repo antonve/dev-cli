@@ -14,16 +14,25 @@ import (
 	"testing"
 	"time"
 
+	"github.com/antonve/dev-cli/internal/config"
 	"github.com/antonve/dev-cli/internal/naming"
 )
 
 type certificateRunner struct {
 	*lifecycleRunner
 	created, ready bool
+	replaceMarker  bool
 	deadline       time.Time
 }
 
 func (r *certificateRunner) Run(ctx context.Context, command string, args []string, in io.Reader) ([]byte, error) {
+	if r.replaceMarker && command == "bazel" && args[0] == "run" {
+		for name, body := range r.objects {
+			if strings.Contains(name, "/configmap/lifecycle-") {
+				r.objects[name] = bytes.ReplaceAll(body, []byte("marker-uid"), []byte("replacement-uid"))
+			}
+		}
+	}
 	if command == "kubectl" && len(args) > 5 {
 		if args[4] == "get" && args[5] == "httproutes" {
 			return []byte(`{"items":[{"metadata":{"generation":1},"status":{"parents":[{"conditions":[{"type":"Accepted","status":"True","observedGeneration":1},{"type":"ResolvedRefs","status":"True","observedGeneration":1}]}]}}]}`), nil
@@ -43,6 +52,7 @@ func (r *certificateRunner) Run(ctx context.Context, command string, args []stri
 			if !deadline.Equal(r.deadline) {
 				return nil, errors.New("readiness wait reset the certificate timeout")
 			}
+			r.events = append(r.events, "certificate-ready")
 			r.ready = true
 			return nil, nil
 		}
@@ -54,12 +64,25 @@ func (r *certificateRunner) Run(ctx context.Context, command string, args []stri
 }
 
 func TestUpWaitsForCertificateCreationAndReadiness(t *testing.T) {
-	for _, issuer := range []string{"lab-ca-acme"} {
-		t.Run(issuer, func(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		mode          config.HostTLS
+		replaceMarker bool
+	}{
+		{"ingress", config.HostTLSCertificate, false},
+		{"listenerSet", config.HostTLSListenerSet, false},
+		{"replaced lifecycle", config.HostTLSListenerSet, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mode := tc.mode
 			base, cfg, _ := lifecycleFixture(t)
 			cfg.Hooks.BeforeUp = nil
 			cfg.Hooks.Deployables = nil
-			cfg.ClusterIssuer, cfg.IngressHost = issuer, "app.dev.lab"
+			cfg.HostTLS, cfg.IngressHost = mode, "app.dev.lab"
+			if mode == config.HostTLSListenerSet {
+				cfg.EdgeGatewayName, cfg.EdgeGatewayNamespace = "edge", "gateway"
+				cfg.EdgeGatewayHTTPSection, cfg.EdgeBackendService = "branches", "inner-proxy"
+			}
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{}`)) }))
 			defer server.Close()
 			previous := http.DefaultClient
@@ -77,14 +100,33 @@ func TestUpWaitsForCertificateCreationAndReadiness(t *testing.T) {
 			previousGateway := gateway
 			gateway = testWaiter(gatewayServer(t, func(w http.ResponseWriter, _ *http.Request) { w.Header().Set("X-Dev-Backend", overlay) }))
 			t.Cleanup(func() { gateway = previousGateway })
-			r := &certificateRunner{lifecycleRunner: base}
+			r := &certificateRunner{lifecycleRunner: base, replaceMarker: tc.replaceMarker}
 			var output bytes.Buffer
 			err := run(context.Background(), []string{"up", "--config", "config.json", "--owner", "alice", "--no-watch"}, &output, &output, r)
+			if tc.replaceMarker {
+				if err == nil || !strings.Contains(err.Error(), "lifecycle changed") || slices.Contains(base.events, "create:ListenerSet") {
+					t.Fatalf("branch reused another lifecycle: err=%v events=%v", err, base.events)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("startup failed: %v %s", err, &output)
 			}
-			if r.created != (issuer != "") || r.ready != (issuer != "") || strings.Contains(output.String(), "warning: branch certificate") {
+			if !r.created || !r.ready || strings.Contains(output.String(), "warning: branch certificate") {
 				t.Fatalf("certificate startup: created=%t ready=%t output=%s", r.created, r.ready, &output)
+			}
+			if mode == config.HostTLSListenerSet {
+				last := -1
+				for _, event := range []string{"create:Certificate", "push", "overlay", "create:ListenerSet", "certificate-ready"} {
+					i := eventIndex(base.events, event)
+					if i <= last {
+						t.Fatalf("missing or out of order %s in %v", event, base.events)
+					}
+					last = i
+				}
+				if slices.Contains(base.events, "replace:Certificate") {
+					t.Fatalf("rewrote pending certificate: %v", base.events)
+				}
 			}
 			for _, raw := range base.objects {
 				var object struct {

@@ -300,6 +300,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, r execx.R
 			defer stopHeartbeat()
 			loop.HeartbeatErrors = heartbeatErrors
 		}
+		// Fresh development branches can issue TLS while images build. Leave a
+		// running branch's certificate alone until its replacement is deployed.
+		routable := hasRoutableDeployable(allDeployables)
+		if !production && marker == nil && routable && cfg.HostTLS == config.HostTLSListenerSet {
+			if err := k.StartBranchCertificate(ctx, cfg, c.owner, branch, rev, c.base, merge, route, expiry); err != nil {
+				return err
+			}
+		}
 		// Teardown images are published while the marker already guards the
 		// route, then recorded so the route can be torn down headlessly.
 		teardown, err := recordTeardown(ctx, k, bz, cfg, rev, route, stdout)
@@ -365,7 +373,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, r execx.R
 		if err := k.ApplyRoutes(ctx, cfg, allDeployables, affected, c.owner, branch, rev, c.base, merge, route, expiry); err != nil {
 			return err
 		}
-		if hasRoutableDeployable(allDeployables) {
+		if routable {
 			if cfg.HostTLS != config.HostTLSListenerSet {
 				if err := k.WaitRoutes(ctx, route); err != nil {
 					return err

@@ -17,7 +17,27 @@ func BranchCertificateName(mode config.HostTLS, route string) string {
 	return naming.Resource("tls", route)
 }
 
-func (c Client) branchEdge(ctx context.Context, cfg config.Config, owner, branch, revision, baseRef, baseRevision, route string, expiry time.Time, created string) ([]any, error) {
+type branchEdge struct {
+	markerUID   string
+	certificate map[string]any
+	routes      []any
+}
+
+// StartBranchCertificate asks cert-manager to issue the certificate. ApplyRoutes
+// publishes the listeners later, only if the same lifecycle still owns the route.
+func (c *Client) StartBranchCertificate(ctx context.Context, cfg config.Config, owner, branch, revision, baseRef, baseRevision, route string, expiry time.Time) error {
+	edge, err := c.branchEdge(ctx, cfg, owner, branch, revision, baseRef, baseRevision, route, expiry, time.Now().UTC().Format(time.RFC3339))
+	if err != nil {
+		return err
+	}
+	if err := c.writeOwnedObjects(ctx, []any{edge.certificate}, owner, route); err != nil {
+		return err
+	}
+	c.certificateOwnerUID = edge.markerUID
+	return nil
+}
+
+func (c Client) branchEdge(ctx context.Context, cfg config.Config, owner, branch, revision, baseRef, baseRevision, route string, expiry time.Time, created string) (*branchEdge, error) {
 	marker := naming.Resource("lifecycle", route)
 	out, err := c.RunKubectl(ctx, []string{"get", "configmap", marker, "--ignore-not-found=true", "-o", "json"}, nil)
 	if err != nil {
@@ -67,31 +87,34 @@ func (c Client) branchEdge(ctx context.Context, cfg config.Config, owner, branch
 		}
 	}
 	service := config.Deployable{Name: "branch-edge"}
-	return []any{
-		map[string]any{
+	return &branchEdge{
+		markerUID: object.Metadata.UID,
+		certificate: map[string]any{
 			"apiVersion": "cert-manager.io/v1", "kind": "Certificate", "metadata": metadata(certificate),
 			"spec": map[string]any{"secretName": certificate, "dnsNames": hosts, "issuerRef": map[string]any{
 				"group": "cert-manager.io", "kind": "ClusterIssuer", "name": cfg.ClusterIssuer,
 			}},
 		},
-		map[string]any{
-			"apiVersion": "gateway.networking.k8s.io/v1", "kind": "ListenerSet", "metadata": metadata(listenerSet),
-			"spec": map[string]any{"parentRef": parent, "listeners": listeners},
-		},
-		routeObject(service, map[string]any{
-			"name": cfg.EdgeGatewayName, "namespace": cfg.EdgeGatewayNamespace, "sectionName": cfg.EdgeGatewayHTTPSection,
-		}, naming.Resource("redirect-edge", route), hosts, []any{map[string]any{"filters": []any{map[string]any{
-			"type": "RequestRedirect", "requestRedirect": map[string]any{"scheme": "https", "statusCode": 308},
-		}}}}, owner, branch, revision, baseRef, baseRevision, route, expiry, created),
-		routeObject(service, map[string]any{"name": listenerSet, "kind": "ListenerSet"}, forward, hosts, []any{map[string]any{
-			"backendRefs": []any{map[string]any{"name": cfg.EdgeBackendService, "namespace": cfg.GatewayNamespace, "port": 80}},
-			"timeouts":    map[string]any{"request": "0s"},
-		}}, owner, branch, revision, baseRef, baseRevision, route, expiry, created),
-		map[string]any{
-			"apiVersion": "gateway.envoyproxy.io/v1alpha1", "kind": "BackendTrafficPolicy", "metadata": metadata(forward),
-			"spec": map[string]any{
-				"targetRefs": []any{map[string]any{"group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "name": forward}},
-				"timeout":    map[string]any{"http": map[string]any{"streamIdleTimeout": "3600s"}},
+		routes: []any{
+			map[string]any{
+				"apiVersion": "gateway.networking.k8s.io/v1", "kind": "ListenerSet", "metadata": metadata(listenerSet),
+				"spec": map[string]any{"parentRef": parent, "listeners": listeners},
+			},
+			routeObject(service, map[string]any{
+				"name": cfg.EdgeGatewayName, "namespace": cfg.EdgeGatewayNamespace, "sectionName": cfg.EdgeGatewayHTTPSection,
+			}, naming.Resource("redirect-edge", route), hosts, []any{map[string]any{"filters": []any{map[string]any{
+				"type": "RequestRedirect", "requestRedirect": map[string]any{"scheme": "https", "statusCode": 308},
+			}}}}, owner, branch, revision, baseRef, baseRevision, route, expiry, created),
+			routeObject(service, map[string]any{"name": listenerSet, "kind": "ListenerSet"}, forward, hosts, []any{map[string]any{
+				"backendRefs": []any{map[string]any{"name": cfg.EdgeBackendService, "namespace": cfg.GatewayNamespace, "port": 80}},
+				"timeouts":    map[string]any{"request": "0s"},
+			}}, owner, branch, revision, baseRef, baseRevision, route, expiry, created),
+			map[string]any{
+				"apiVersion": "gateway.envoyproxy.io/v1alpha1", "kind": "BackendTrafficPolicy", "metadata": metadata(forward),
+				"spec": map[string]any{
+					"targetRefs": []any{map[string]any{"group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "name": forward}},
+					"timeout":    map[string]any{"http": map[string]any{"streamIdleTimeout": "3600s"}},
+				},
 			},
 		},
 	}, nil
