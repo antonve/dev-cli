@@ -136,8 +136,14 @@ Gateway. Set `edgeBackendService` to the in-cluster routing Gateway's Service
 name in `gatewayNamespace`, and grant the edge route's namespace access to
 that Service with a ReferenceGrant. The issuer's HTTP-01 solver must attach to the same
 `edgeGatewayHTTPSection` as the redirect so the exact challenge path takes
-priority. Startup waits for issuance, the programmed ListenerSet, and route
-admission. The lifecycle marker owns the ListenerSet and Certificate. With
+priority. For a new development branch, dev-cli requests the certificate
+after recording teardown instructions on the lifecycle marker. Issuance
+then overlaps tenant setup and workload image builds. It creates the ListenerSet only after deploying the
+overlays and confirming the marker still has the same UID. Updates and
+production branches request their certificates at rollout. Startup waits
+for issuance, the programmed ListenerSet, and route admission.
+
+The lifecycle marker owns the ListenerSet and Certificate. With
 cert-manager's certificate owner references enabled, teardown also removes the
 issued Secret. The CLI does not need Secret access.
 

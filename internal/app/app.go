@@ -309,6 +309,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, r execx.R
 		if err := saveTeardown(ctx, k, route, cfg.Hooks, deployableNames, teardown); err != nil {
 			return err
 		}
+		// Start issuance only once headless cleanup can remove the branch.
+		// Existing branches keep their current certificate until rollout.
+		routable := hasRoutableDeployable(allDeployables)
+		if !production && marker == nil && routable && cfg.HostTLS == config.HostTLSListenerSet {
+			if err := k.StartBranchCertificate(ctx, cfg, c.owner, branch, rev, c.base, merge, route, expiry); err != nil {
+				return err
+			}
+		}
 		for _, name := range selectedDependencies {
 			d, ok := cfg.Dependency(name)
 			if !ok {
@@ -365,7 +373,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, r execx.R
 		if err := k.ApplyRoutes(ctx, cfg, allDeployables, affected, c.owner, branch, rev, c.base, merge, route, expiry); err != nil {
 			return err
 		}
-		if hasRoutableDeployable(allDeployables) {
+		if routable {
 			if cfg.HostTLS != config.HostTLSListenerSet {
 				if err := k.WaitRoutes(ctx, route); err != nil {
 					return err
