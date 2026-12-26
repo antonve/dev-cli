@@ -56,7 +56,7 @@ func (h *headlessFlags) run(ctx context.Context, command string, c *common, r ex
 		fmt.Fprintf(stdout, "removed %d expired route(s)\n", n)
 		return err
 	}
-	if err := teardownRoute(ctx, k, nil, "", h.route, stdout); err != nil {
+	if _, err := teardownRoute(ctx, k, nil, "", h.route, stdout); err != nil {
 		return err
 	}
 	fmt.Fprintf(stdout, "removed route %s\n", h.route)
@@ -138,7 +138,7 @@ func cleanupRouteHeadless(ctx context.Context, k kube.Client, route string, now 
 	if !now.After(expiry) {
 		return false, nil
 	}
-	if err := teardownRoute(ctx, k, nil, "", route, w); err != nil {
+	if _, err := teardownRoute(ctx, k, nil, "", route, w); err != nil {
 		return false, err
 	}
 	return true, nil

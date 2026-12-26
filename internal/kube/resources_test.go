@@ -144,7 +144,7 @@ func TestProvisionIsIdempotentAndCollisionSafe(t *testing.T) {
 	if err := c.Provision(context.Background(), d, "bob", "route-b"); err == nil || !strings.Contains(err.Error(), "refusing") {
 		t.Fatalf("collision error = %v", err)
 	}
-	if err := c.RemoveDependency(context.Background(), d, "alice", "route-a"); err != nil {
+	if _, err := c.RemoveDependency(context.Background(), d, "alice", "route-a"); err != nil {
 		t.Fatal(err)
 	}
 	if r.objects[key] == nil {
@@ -171,7 +171,7 @@ func TestChangedManifestCannotDeleteOlderRetainedObject(t *testing.T) {
 	if err := c.Provision(context.Background(), disposable, "alice", "route-a"); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.RemoveDependency(context.Background(), disposable, "alice", "route-a"); err != nil {
+	if _, err := c.RemoveDependency(context.Background(), disposable, "alice", "route-a"); err != nil {
 		t.Fatal(err)
 	}
 	if r.objects["apps/configmap/retained-route-a"] == nil {

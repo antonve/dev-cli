@@ -260,37 +260,38 @@ func (c Client) ensureManagedJSON(out []byte, kind, name, managed, owner, route 
 	return nil
 }
 
-func (c Client) RemoveDependency(ctx context.Context, d config.Dependency, owner, route string) error {
+func (c Client) RemoveDependency(ctx context.Context, d config.Dependency, owner, route string) (bool, error) {
 	if d.Retention == "retain" {
-		return nil
+		return false, nil
 	}
 	recorded, err := c.RenderDependency(d, route)
 	if err != nil {
-		return err
+		return false, err
 	}
 	return c.RemoveRecorded(ctx, recorded, owner, route)
 }
 
-func (c Client) RemoveRecorded(ctx context.Context, d RecordedDependency, owner, route string) error {
+func (c Client) RemoveRecorded(ctx context.Context, d RecordedDependency, owner, route string) (bool, error) {
 	if d.Retention != "down" {
-		return nil
+		return false, nil
 	}
 	c = c.In(d.Namespace)
 	objects := d.objects()
 	if err := prepareObjects(objects, d.Namespace, dependencyManaged, owner, route, d.Name); err != nil {
-		return err
+		return false, err
 	}
+	removed := false
 	for _, object := range objects {
 		kind, name := objectIdentity(object)
 		existing, err := c.RunKubectl(ctx, []string{"get", kind, name, "--ignore-not-found=true", "-o", "json"}, nil)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if len(bytes.TrimSpace(existing)) == 0 {
 			continue
 		}
 		if err := c.ensureManagedJSON(existing, kind, name, dependencyManaged, owner, route); err != nil {
-			return err
+			return false, err
 		}
 		var current struct {
 			Metadata struct {
@@ -299,22 +300,22 @@ func (c Client) RemoveRecorded(ctx context.Context, d RecordedDependency, owner,
 			} `json:"metadata"`
 		}
 		if json.Unmarshal(existing, &current) != nil || current.Metadata.Annotations["dev-cli.io/retention"] != "down" || current.Metadata.UID == "" {
-			return fmt.Errorf("refusing to delete retained dependency object %s/%s", kind, name)
+			return false, fmt.Errorf("refusing to delete retained dependency object %s/%s", kind, name)
 		}
 		path, err := c.namespacedResourcePath(ctx, object, name)
 		if err != nil {
-			return err
+			return false, err
 		}
 		options, _ := json.Marshal(map[string]any{"apiVersion": "v1", "kind": "DeleteOptions", "propagationPolicy": "Foreground", "preconditions": map[string]any{"uid": current.Metadata.UID}})
 		if _, err := c.RunKubectl(ctx, []string{"delete", "--raw", path, "-f", "-"}, bytes.NewReader(options)); err != nil {
-			return err
+			return false, err
 		}
 		deadline := time.Now().Add(30 * time.Second)
 		deleted := false
 		for time.Now().Before(deadline) {
 			out, err := c.RunKubectl(ctx, []string{"get", kind, name, "--ignore-not-found=true", "-o", "json"}, nil)
 			if err != nil {
-				return err
+				return false, err
 			}
 			if len(bytes.TrimSpace(out)) == 0 {
 				deleted = true
@@ -331,15 +332,16 @@ func (c Client) RemoveRecorded(ctx context.Context, d RecordedDependency, owner,
 			}
 			select {
 			case <-ctx.Done():
-				return ctx.Err()
+				return false, ctx.Err()
 			case <-time.After(250 * time.Millisecond):
 			}
 		}
 		if !deleted {
-			return fmt.Errorf("timed out waiting for dependency object %s/%s uid %s to be deleted", kind, name, current.Metadata.UID)
+			return false, fmt.Errorf("timed out waiting for dependency object %s/%s uid %s to be deleted", kind, name, current.Metadata.UID)
 		}
+		removed = true
 	}
-	return nil
+	return removed, nil
 }
 
 func (c Client) namespacedResourcePath(ctx context.Context, object map[string]any, name string) (string, error) {

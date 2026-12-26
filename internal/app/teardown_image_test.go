@@ -255,8 +255,13 @@ func TestProductionDownUndoesTheLastHookedDeploy(t *testing.T) {
 
 func TestProductionDownWithoutMarker(t *testing.T) {
 	base, path, _ := productionFixture(t, false)
-	var out bytes.Buffer
-	if err := run(context.Background(), []string{"down", "--config", path, "--owner", "alice"}, &out, &out, base); err != nil {
-		t.Fatalf("down of a route that was never deployed: %v\n%s", err, out.String())
+	route := naming.RouteKey("alice", "feature/hooks")
+	base.objects["ns/service/worker-"+route] = []byte(`{"kind":"Service"}`)
+	for _, want := range []string{"removed route " + route, "no environment for this owner and branch"} {
+		var out bytes.Buffer
+		err := run(context.Background(), []string{"down", "--config", path, "--owner", "alice"}, &out, &out, base)
+		if err != nil || out.String() != want+" local-loop-stopped=false\n" {
+			t.Fatalf("down: got %q, %v, want %q with local loop status", out.String(), err, want)
+		}
 	}
 }

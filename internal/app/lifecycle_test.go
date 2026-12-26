@@ -98,12 +98,17 @@ func (r *lifecycleRunner) Run(_ context.Context, command string, args []string, 
 			return nil, nil
 		}
 		r.events = append(r.events, "delete-overlays")
+		var deleted []string
 		for k := range r.objects {
 			if strings.HasPrefix(k, ns+"/") && !strings.Contains(k, "/lease/") && !strings.Contains(k, "/job/") && !strings.Contains(k, "/configmap/lifecycle-") {
 				delete(r.objects, k)
+				deleted = append(deleted, strings.TrimPrefix(k, ns+"/"))
 			}
 		}
-		return nil, nil
+		if len(deleted) == 0 {
+			return []byte("No resources found\n"), nil
+		}
+		return []byte(strings.Join(deleted, "\n")), nil
 	}
 	if verb == "wait" {
 		r.events = append(r.events, "wait-pods")
