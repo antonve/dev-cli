@@ -74,6 +74,9 @@ type Client struct {
 	Run                execx.Runner
 	Context, Namespace string
 	Variables          map[string]string
+	// TeardownLocks maps targets used by teardown hooks to their lock
+	// namespace, or "" for shared targets. Other commands leave it nil.
+	TeardownLocks map[string]string
 	// ManifestRoot confines manifests and workload templates; empty means the
 	// working directory, which is the repository checkout.
 	ManifestRoot        string
