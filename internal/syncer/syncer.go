@@ -252,6 +252,7 @@ func (l Loop) Watch(ctx context.Context, ds []config.Deployable, report func(str
 	type state struct {
 		d                config.Deployable
 		hash             string
+		rejectedHash     string
 		runtime          string
 		dependencyHash   string
 		checkAt, retryAt time.Time
@@ -291,8 +292,11 @@ func (l Loop) Watch(ctx context.Context, ds []config.Deployable, report func(str
 					if err != nil {
 						states[i].hash = ""
 						report(states[i].d.Name + ": " + err.Error())
-						if stateErr := l.Kube.In(states[i].d.WorkloadNamespace(l.Config)).RecordSync(ctx, l.Route, states[i].d.Name, err); stateErr != nil {
-							report(stateErr.Error())
+						// Keep the readiness error in dev status until the next edit.
+						if states[i].rejectedHash == "" {
+							if stateErr := l.Kube.In(states[i].d.WorkloadNamespace(l.Config)).RecordSync(ctx, l.Route, states[i].d.Name, err); stateErr != nil {
+								report(stateErr.Error())
+							}
 						}
 						states[i].retryAt = time.Now().Add(2 * time.Second)
 						continue
@@ -313,9 +317,10 @@ func (l Loop) Watch(ctx context.Context, ds []config.Deployable, report func(str
 					report(err.Error())
 					continue
 				}
-				if h == states[i].hash && states[i].failures == 0 {
+				if h == states[i].rejectedHash || (h == states[i].hash && states[i].failures == 0) {
 					continue
 				}
+				states[i].rejectedHash = ""
 				d := states[i].d
 				dependencyFiles, err := files(l.Bazel.Run, l.Root, d.DependencyPaths, d.SyncExcludes)
 				if err != nil {
@@ -337,8 +342,16 @@ func (l Loop) Watch(ctx context.Context, ds []config.Deployable, report func(str
 					if err := l.Kube.In(d.WorkloadNamespace(l.Config)).RecordSync(ctx, l.Route, d.Name, syncErr); err != nil {
 						report(err.Error())
 					}
-					states[i].failures++
-					states[i].retryAt = time.Now().Add(retryDelay(states[i].failures))
+					if errors.Is(syncErr, kube.ErrBinaryRestored) {
+						// Pod checks invalidate hash. Remember the rejected edit separately
+						// and let a revert sync again to clear the error.
+						states[i].rejectedHash = h
+						states[i].hash = ""
+						states[i].failures = 0
+					} else {
+						states[i].failures++
+						states[i].retryAt = time.Now().Add(retryDelay(states[i].failures))
+					}
 					report(d.Name + ": " + syncErr.Error())
 					continue
 				}

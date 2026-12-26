@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/antonve/dev-cli/internal/bazel"
@@ -91,6 +92,92 @@ func TestUnchangedBackendBinaryKeepsRunningProcess(t *testing.T) {
 	if err := l.syncBackend(context.Background(), d); err == nil || r.kubeCalls != before {
 		t.Fatalf("failed build touched process: error=%v kubeCalls=%d", err, r.kubeCalls)
 	}
+}
+
+type restoreRunner struct {
+	unchangedBinaryRunner
+	builds, rollbacks int
+	health            string
+	lookupFailed      bool
+}
+
+func (r *restoreRunner) Run(ctx context.Context, name string, args []string, in io.Reader) ([]byte, error) {
+	command := strings.Join(args, " ")
+	switch {
+	case name == "git":
+		return []byte("main.go\x00"), nil
+	case name == "bazel" && args[0] == "build":
+		r.builds++
+	case r.rollbacks == 3 && !r.lookupFailed && strings.Contains(command, "get pods"):
+		r.lookupFailed = true
+		return nil, errors.New("pod lookup failed")
+	case strings.Contains(command, "cmp -s"):
+		source, err := os.ReadFile(r.path)
+		if err != nil || string(source) != "working" {
+			return []byte("different"), err
+		}
+	case strings.Contains(command, "touch /work/rollback"):
+		r.rollbacks++
+		return nil, nil
+	case strings.Contains(command, "wget"):
+		// The bad edit never starts. The first rollback also fails readiness.
+		if r.rollbacks < 2 || r.activations > r.rollbacks {
+			return nil, errors.New("not ready")
+		}
+	case strings.Contains(command, "dev-cli.io/sync-health="):
+		r.health = command
+	}
+	return r.unchangedBinaryRunner.Run(ctx, name, args, in)
+}
+
+func TestWatchWaitsForEditAfterRestoringBinary(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root := t.TempDir()
+		r := &restoreRunner{unchangedBinaryRunner: unchangedBinaryRunner{path: filepath.Join(root, "main.go")}}
+		edit := func(source string) {
+			t.Helper()
+			if err := os.WriteFile(r.path, []byte(source), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		edit("working")
+		loop := Loop{Bazel: bazel.Bazel{Run: r}, Kube: kube.Client{Run: r}, Root: root, HeartbeatErrors: make(chan string)}
+		d := config.Deployable{Name: "api", Kind: "backend", SourceRoots: []string{"main.go"}, BuildTarget: "//:api", Port: 8080}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var reports []string
+		go func() {
+			if err := loop.Watch(ctx, []config.Deployable{d}, func(s string) { reports = append(reports, s) }); err != nil {
+				t.Error(err)
+			}
+		}()
+		synctest.Wait()
+		edit("broken")
+		// Allow for readiness timeouts, the retry and more than the maximum backoff.
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if len(reports) < 2 || !strings.Contains(reports[0], "rollback was not ready") || !strings.Contains(reports[1], "restored last working binary") {
+			t.Fatalf("expected retry after failed rollback, then restoration: %v", reports)
+		}
+		if r.builds != 2 || r.activations != 2 || len(reports) != 2 || !strings.Contains(r.health, "restored last working binary") {
+			t.Fatalf("expected restored binary and visible error until edit: builds=%d activations=%d reports=%v health=%s", r.builds, r.activations, reports, r.health)
+		}
+		edit("working")
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if r.builds != 3 || r.activations != 2 || reports[len(reports)-1] != "api: synced" || !strings.Contains(r.health, "sync-health=healthy") {
+			t.Fatalf("revert should clear the error without restarting: builds=%d activations=%d reports=%v health=%s", r.builds, r.activations, reports, r.health)
+		}
+		edit("broken")
+		time.Sleep(20 * time.Second)
+		synctest.Wait()
+		if !r.lookupFailed || r.builds != 4 || r.rollbacks != 3 {
+			t.Fatalf("pod lookup failure should not retry the same edit: builds=%d reports=%v", r.builds, reports)
+		}
+		if !strings.Contains(r.health, "restored last working binary") {
+			t.Fatalf("pod lookup masked the readiness error: %s", r.health)
+		}
+	})
 }
 
 func TestFilesUseGitSafeSetAndRejectSymlinkEscape(t *testing.T) {

@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -780,6 +781,9 @@ func (c Client) waitReady(ctx context.Context, pod, container string, after int,
 	}
 	return fmt.Errorf("process did not become ready within %s", timeout)
 }
+
+var ErrBinaryRestored = errors.New("update failed readiness; restored last working binary")
+
 func (c Client) SyncBinary(ctx context.Context, pod, container, local, name, healthURL string) error {
 	// The supervisor must never observe a binary while it is being copied.
 	// Interrupted uploads are inert; only a completed upload becomes next.
@@ -814,7 +818,7 @@ func (c Client) SyncBinary(ctx context.Context, pod, container, local, name, hea
 	if rollbackErr := c.waitReady(ctx, pod, container, rollbackGeneration, healthURL, 10*time.Second); rollbackErr != nil {
 		return fmt.Errorf("%s update failed and rollback was not ready: %w", name, rollbackErr)
 	}
-	return fmt.Errorf("%s update failed readiness; restored last working binary", name)
+	return fmt.Errorf("%s %w", name, ErrBinaryRestored)
 }
 
 func (c Client) Down(ctx context.Context, owner, route string) error {
