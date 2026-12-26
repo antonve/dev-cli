@@ -263,6 +263,10 @@ Task rules:
   finished. An expired Lease or a missing Job isn't enough, because the old
   client may only be paused and could still create the Job. See
   [troubleshooting](troubleshooting.md) for manual recovery.
+- After the last teardown hook succeeds, dev tries to delete each unheld
+  Lease whose teardown hooks all use `${DEV_ROUTE}` in the target. Shared
+  targets and older records without a target template keep their Leases.
+  If the cluster denies deletion, teardown continues with a warning.
 - `imageName`, `pushTarget` and `container` publish the current checkout and
   inject its digest into that container (regular or init). Without them, the
   Job's manifest must pin its own image.

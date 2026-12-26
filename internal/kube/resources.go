@@ -381,8 +381,8 @@ func (c Client) namespacedResourcePath(ctx context.Context, object map[string]an
 
 type lease struct {
 	Metadata struct {
-		Name, ResourceVersion string
-		Labels                map[string]string
+		Name, Namespace, UID, ResourceVersion string
+		Labels, Annotations                   map[string]string
 	} `json:"metadata"`
 	Spec struct {
 		Holder   string    `json:"holderIdentity"`
@@ -394,6 +394,48 @@ type lease struct {
 func lockName(target string) string {
 	sum := sha256.Sum256([]byte(target))
 	return "dev-task-" + hex.EncodeToString(sum[:])[:16]
+}
+
+func (c Client) recordTeardownLock(task RecordedTask, namespace, route string) {
+	if c.TeardownLocks == nil {
+		return
+	}
+	// Every hook using this target must prove it belongs to this route.
+	// Older markers only have the rendered target, which could be shared.
+	target, err := substitute(task.TargetTemplate, route, task.Namespace, c.Variables)
+	if err != nil || !strings.Contains(task.TargetTemplate, "${DEV_ROUTE}") || target != task.Target {
+		c.TeardownLocks[task.Target] = ""
+	} else if _, seen := c.TeardownLocks[target]; !seen {
+		c.TeardownLocks[target] = namespace
+	}
+}
+
+func (c Client) DeleteTaskLock(ctx context.Context, target string) error {
+	name := lockName(target)
+	out, err := c.RunKubectl(ctx, []string{"get", "lease", name, "--ignore-not-found=true", "-o", "json"}, nil)
+	if err != nil || len(bytes.TrimSpace(out)) == 0 {
+		return err
+	}
+	var current lease
+	if err := json.Unmarshal(out, &current); err != nil {
+		return err
+	}
+	m := current.Metadata
+	if current.Spec.Holder != "" {
+		return nil
+	}
+	if m.Name != name || m.Namespace != c.Namespace || m.Labels[ManagedLabel] != lockManaged ||
+		m.Annotations["dev-cli.io/task-target"] != target || m.UID == "" || m.ResourceVersion == "" {
+		return fmt.Errorf("refusing to delete unverified lease/%s", name)
+	}
+	// A new holder can acquire the same Lease (and UID) after our read.
+	options, _ := json.Marshal(map[string]any{
+		"apiVersion": "v1", "kind": "DeleteOptions",
+		"preconditions": map[string]string{"uid": m.UID, "resourceVersion": m.ResourceVersion},
+	})
+	path := "/apis/coordination.k8s.io/v1/namespaces/" + url.PathEscape(c.Namespace) + "/leases/" + name
+	_, err = c.RunKubectl(ctx, []string{"delete", "--raw", path, "-f", "-"}, bytes.NewReader(options))
+	return err
 }
 
 func (c Client) acquireTaskLock(ctx context.Context, task config.Task, lockNamespace, holder string, timeout time.Duration) (func(), error) {
@@ -491,12 +533,13 @@ func (c Client) holderJobState(ctx context.Context, holder string) (bool, bool, 
 // RecordedTask is a task Job rendered for one route: variables substituted
 // and its published image injected. Running it needs only the cluster.
 type RecordedTask struct {
-	Namespace    string         `json:"namespace"`
-	Target       string         `json:"target"`
-	Timeout      string         `json:"timeout"`
-	Dependencies []string       `json:"dependencies,omitempty"`
-	Image        string         `json:"image,omitempty"`
-	Job          map[string]any `json:"job"`
+	Namespace      string         `json:"namespace"`
+	Target         string         `json:"target"`
+	TargetTemplate string         `json:"targetTemplate,omitempty"`
+	Timeout        string         `json:"timeout"`
+	Dependencies   []string       `json:"dependencies,omitempty"`
+	Image          string         `json:"image,omitempty"`
+	Job            map[string]any `json:"job"`
 }
 
 func (c Client) RenderTask(task config.Task, image, route string) (RecordedTask, error) {
@@ -539,7 +582,11 @@ func (c Client) RenderTask(task config.Task, image, route string) (RecordedTask,
 			return RecordedTask{}, fmt.Errorf("task %s has no image container %q", task.Name, task.Container)
 		}
 	}
-	return RecordedTask{Namespace: task.Namespace, Target: target, Timeout: task.Timeout, Dependencies: task.Dependencies, Image: image, Job: objects[0]}, nil
+	recorded := RecordedTask{Namespace: task.Namespace, Target: target, Timeout: task.Timeout, Dependencies: task.Dependencies, Image: image, Job: objects[0]}
+	if strings.Contains(task.Target, "${DEV_ROUTE}") {
+		recorded.TargetTemplate = task.Target
+	}
+	return recorded, nil
 }
 
 func (c Client) RunTask(ctx context.Context, task config.Task, lockNamespace, image, revision, owner, route string) error {
@@ -613,6 +660,7 @@ func (c Client) RunRecordedTask(ctx context.Context, taskName string, recorded R
 			}
 			if condition.Type == "Complete" {
 				release()
+				c.recordTeardownLock(recorded, lockNamespace, route)
 				return nil
 			}
 			if condition.Type == "Failed" {

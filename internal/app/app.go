@@ -770,6 +770,7 @@ func teardownRoute(ctx context.Context, k kube.Client, cfg *config.Config, owner
 		}
 	}
 	if marker != nil {
+		k.TeardownLocks = make(map[string]string)
 		for _, name := range marker.Deployables {
 			if err := runTasks(marker.Hooks.Deployables[name].AfterStop); err != nil {
 				return false, err
@@ -777,6 +778,14 @@ func teardownRoute(ctx context.Context, k kube.Client, cfg *config.Config, owner
 		}
 		if err := runTasks(marker.Hooks.AfterDown); err != nil {
 			return false, err
+		}
+		for target, namespace := range k.TeardownLocks {
+			if namespace == "" || !slices.Contains(namespaces, namespace) {
+				continue
+			}
+			if err := k.In(namespace).DeleteTaskLock(ctx, target); err != nil {
+				fmt.Fprintf(w, "warning: route %s: could not remove task Lease in %s: %v\n", route, namespace, err)
+			}
 		}
 	}
 	if err := removeDependencies(); err != nil {
