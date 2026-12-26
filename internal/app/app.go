@@ -149,10 +149,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, r execx.R
 		if err != nil {
 			return fmt.Errorf("stop local loop: %w", err)
 		}
-		if err := teardown(ctx, k, cfg, c.owner, route, stdout); err != nil {
+		found, err := teardownRoute(ctx, k, &cfg, c.owner, route, stdout)
+		if err != nil {
 			return err
 		}
-		fmt.Fprintf(stdout, "removed route %s local-loop-stopped=%t\n", route, stopped)
+		message := "no environment for this owner and branch"
+		if found {
+			message = "removed route " + route
+		}
+		fmt.Fprintf(stdout, "%s local-loop-stopped=%t\n", message, stopped)
 		return nil
 	case "logs":
 		return logs(ctx, k, cfg, route, service, stdout, stderr)
@@ -625,39 +630,41 @@ func recordedHooks(cfg config.Config, route string, marker *kube.Lifecycle) bool
 }
 
 func teardown(ctx context.Context, k kube.Client, cfg config.Config, owner, route string, w io.Writer) error {
-	return teardownRoute(ctx, k, &cfg, owner, route, w)
+	_, err := teardownRoute(ctx, k, &cfg, owner, route, w)
+	return err
 }
 
 // teardownRoute tears a route down using the checkout's config, or, with a nil
 // cfg, headlessly: from the data recorded in its marker, under the marker's
-// owner.
-func teardownRoute(ctx context.Context, k kube.Client, cfg *config.Config, owner, route string, w io.Writer) error {
+// owner. It reports whether the route existed.
+func teardownRoute(ctx context.Context, k kube.Client, cfg *config.Config, owner, route string, w io.Writer) (bool, error) {
 	marker, err := k.ReadLifecycle(ctx, route)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if cfg == nil {
 		if marker == nil {
-			return fmt.Errorf("route %s has no lifecycle marker in namespace %s", route, k.Namespace)
+			return false, fmt.Errorf("route %s has no lifecycle marker in namespace %s", route, k.Namespace)
 		}
 		if err := headlessReady(route, marker); err != nil {
-			return err
+			return false, err
 		}
 		owner = marker.Owner
 	}
 	if marker != nil {
 		k.Variables = marker.Variables
 		if owner != marker.Owner {
-			return fmt.Errorf("route %s belongs to %s", route, marker.Owner)
+			return false, fmt.Errorf("route %s belongs to %s", route, marker.Owner)
 		}
 	}
 	if marker != nil && cfg != nil && !recordedHooks(*cfg, route, marker) {
 		for _, name := range marker.Hooks.TaskNames() {
 			if _, ok := cfg.Task(name); !ok {
-				return fmt.Errorf("route %s recorded task %q is missing from config", route, name)
+				return false, fmt.Errorf("route %s recorded task %q is missing from config", route, name)
 			}
 		}
 	}
+	var found bool
 	var namespaces []string
 	var runTasks func(tasks []string) error
 	var removeDependencies func() error
@@ -680,13 +687,15 @@ func teardownRoute(ctx context.Context, k kube.Client, cfg *config.Config, owner
 		}
 		removeDependencies = func() error {
 			for _, dependency := range cfg.Dependencies {
-				if err := k.RemoveDependency(ctx, dependency, owner, route); err != nil {
+				removed, err := k.RemoveDependency(ctx, dependency, owner, route)
+				if err != nil {
 					return err
 				}
+				found = found || removed
 			}
 			if recorded {
 				for _, dependency := range marker.Teardown.Dependencies {
-					if err := k.RemoveRecorded(ctx, dependency, owner, route); err != nil {
+					if _, err := k.RemoveRecorded(ctx, dependency, owner, route); err != nil {
 						return err
 					}
 				}
@@ -701,7 +710,7 @@ func teardownRoute(ctx context.Context, k kube.Client, cfg *config.Config, owner
 		}
 		removeDependencies = func() error {
 			for _, dependency := range recorded.Dependencies {
-				if err := k.RemoveRecorded(ctx, dependency, owner, route); err != nil {
+				if _, err := k.RemoveRecorded(ctx, dependency, owner, route); err != nil {
 					return err
 				}
 			}
@@ -718,8 +727,9 @@ func teardownRoute(ctx context.Context, k kube.Client, cfg *config.Config, owner
 		for _, namespace := range namespaces {
 			list, err := k.In(namespace).List(ctx, kube.ManagedLabel+"=dev-cli,"+kube.OwnerLabel+"="+naming.Slug(owner, 40)+","+kube.RouteLabel+"="+route)
 			if err != nil {
-				return err
+				return false, err
 			}
+			found = found || len(list.Items) > 0
 			for _, item := range list.Items {
 				if name := item.Metadata.Labels[kube.ServiceLabel]; name != "" {
 					stopped[name] = true
@@ -734,18 +744,20 @@ func teardownRoute(ctx context.Context, k kube.Client, cfg *config.Config, owner
 		if marker != nil {
 			marker.Deployables = services
 			if err := k.SaveLifecycle(ctx, route, *marker); err != nil {
-				return err
+				return false, err
 			}
 		}
 		for _, namespace := range namespaces {
-			if err := k.In(namespace).Down(ctx, owner, route); err != nil {
-				return err
+			removed, err := k.In(namespace).Down(ctx, owner, route)
+			if err != nil {
+				return false, err
 			}
+			found = found || removed
 		}
 		for _, name := range services {
 			for _, namespace := range namespaces {
 				if err := k.In(namespace).WaitStopped(ctx, route, name); err != nil {
-					return err
+					return false, err
 				}
 			}
 		}
@@ -753,32 +765,32 @@ func teardownRoute(ctx context.Context, k kube.Client, cfg *config.Config, owner
 			marker.Deployables = services
 			marker.OverlaysStopped = true
 			if err := k.SaveLifecycle(ctx, route, *marker); err != nil {
-				return err
+				return false, err
 			}
 		}
 	}
 	if marker != nil {
 		for _, name := range marker.Deployables {
 			if err := runTasks(marker.Hooks.Deployables[name].AfterStop); err != nil {
-				return err
+				return false, err
 			}
 		}
 		if err := runTasks(marker.Hooks.AfterDown); err != nil {
-			return err
+			return false, err
 		}
 	}
 	if err := removeDependencies(); err != nil {
-		return err
+		return false, err
 	}
 	for _, namespace := range namespaces {
 		if err := k.In(namespace).DeleteTasks(ctx, owner, route); err != nil {
-			return err
+			return false, err
 		}
 	}
 	if marker != nil {
-		return k.DeleteLifecycle(ctx, owner, route)
+		return true, k.DeleteLifecycle(ctx, owner, route)
 	}
-	return nil
+	return found, nil
 }
 
 // cleanup tears down every expired route, also after one of them fails, and returns the failures together. With a

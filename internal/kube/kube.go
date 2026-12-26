@@ -821,10 +821,11 @@ func (c Client) SyncBinary(ctx context.Context, pod, container, local, name, hea
 	return fmt.Errorf("%s %w", name, ErrBinaryRestored)
 }
 
-func (c Client) Down(ctx context.Context, owner, route string) error {
+func (c Client) Down(ctx context.Context, owner, route string) (bool, error) {
 	sel := ManagedLabel + "=dev-cli," + OwnerLabel + "=" + naming.Slug(owner, 40) + "," + RouteLabel + "=" + route + "," + LifecycleLabel + "!=true"
-	_, err := c.RunKubectl(ctx, []string{"delete", ownedResources, "-l", sel, "--ignore-not-found=true", "--cascade=foreground", "--wait=true", "--timeout=120s"}, nil)
-	return err
+	out, err := c.RunKubectl(ctx, []string{"delete", ownedResources, "-l", sel, "--ignore-not-found=true", "--cascade=foreground", "--wait=true", "--timeout=120s", "-o", "name"}, nil)
+	// Only deleted objects have a resource/name line. An empty selection can print "No resources found".
+	return bytes.ContainsRune(out, '/'), err
 }
 
 func (c Client) DeleteTasks(ctx context.Context, owner, route string) error {
