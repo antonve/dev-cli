@@ -22,6 +22,7 @@ type certificateRunner struct {
 	*lifecycleRunner
 	created, ready bool
 	replaceMarker  bool
+	failRecord     bool
 	deadline       time.Time
 }
 
@@ -34,6 +35,9 @@ func (r *certificateRunner) Run(ctx context.Context, command string, args []stri
 		}
 	}
 	if command == "kubectl" && len(args) > 5 {
+		if r.failRecord && args[4] == "patch" && args[5] == "configmap" {
+			return nil, errors.New("save teardown failed")
+		}
 		if args[4] == "get" && args[5] == "httproutes" {
 			return []byte(`{"items":[{"metadata":{"generation":1},"status":{"parents":[{"conditions":[{"type":"Accepted","status":"True","observedGeneration":1},{"type":"ResolvedRefs","status":"True","observedGeneration":1}]}]}}]}`), nil
 		}
@@ -65,13 +69,14 @@ func (r *certificateRunner) Run(ctx context.Context, command string, args []stri
 
 func TestUpWaitsForCertificateCreationAndReadiness(t *testing.T) {
 	for _, tc := range []struct {
-		name          string
-		mode          config.HostTLS
-		replaceMarker bool
+		name                      string
+		mode                      config.HostTLS
+		replaceMarker, failRecord bool
 	}{
-		{"ingress", config.HostTLSCertificate, false},
-		{"listenerSet", config.HostTLSListenerSet, false},
-		{"replaced lifecycle", config.HostTLSListenerSet, true},
+		{"ingress", config.HostTLSCertificate, false, false},
+		{"listenerSet", config.HostTLSListenerSet, false, false},
+		{"replaced lifecycle", config.HostTLSListenerSet, true, false},
+		{"missing teardown", config.HostTLSListenerSet, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mode := tc.mode
@@ -100,9 +105,15 @@ func TestUpWaitsForCertificateCreationAndReadiness(t *testing.T) {
 			previousGateway := gateway
 			gateway = testWaiter(gatewayServer(t, func(w http.ResponseWriter, _ *http.Request) { w.Header().Set("X-Dev-Backend", overlay) }))
 			t.Cleanup(func() { gateway = previousGateway })
-			r := &certificateRunner{lifecycleRunner: base, replaceMarker: tc.replaceMarker}
+			r := &certificateRunner{lifecycleRunner: base, replaceMarker: tc.replaceMarker, failRecord: tc.failRecord}
 			var output bytes.Buffer
 			err := run(context.Background(), []string{"up", "--config", "config.json", "--owner", "alice", "--no-watch"}, &output, &output, r)
+			if tc.failRecord {
+				if err == nil || !strings.Contains(err.Error(), "save teardown failed") || slices.Contains(base.events, "create:Certificate") {
+					t.Fatalf("expected no TLS before teardown is recorded: err=%v events=%v", err, base.events)
+				}
+				return
+			}
 			if tc.replaceMarker {
 				if err == nil || !strings.Contains(err.Error(), "lifecycle changed") || slices.Contains(base.events, "create:ListenerSet") {
 					t.Fatalf("branch reused another lifecycle: err=%v events=%v", err, base.events)
