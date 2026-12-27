@@ -250,6 +250,7 @@ func (l Loop) Watch(ctx context.Context, ds []config.Deployable, report func(str
 		heartbeatErrors = messages
 	}
 	type state struct {
+		watch            sourceWatch
 		d                config.Deployable
 		hash             string
 		rejectedHash     string
@@ -273,6 +274,11 @@ func (l Loop) Watch(ctx context.Context, ds []config.Deployable, report func(str
 		}
 		states = append(states, state{d: d, hash: started.sources, runtime: runtime, dependencyHash: started.dependencies})
 	}
+	defer func() {
+		for i := range states {
+			states[i].watch.close()
+		}
+	}()
 	t := time.NewTicker(300 * time.Millisecond)
 	defer t.Stop()
 	for {
@@ -286,6 +292,8 @@ func (l Loop) Watch(ctx context.Context, ds []config.Deployable, report func(str
 				if time.Now().Before(states[i].retryAt) {
 					continue
 				}
+				// Always reconcile on the pod check, even if a new source is
+				// in a directory we don't watch or no event reached us.
 				if time.Now().After(states[i].checkAt) {
 					states[i].checkAt = time.Now().Add(2 * time.Second)
 					_, runtime, err := l.podRuntime(ctx, states[i].d)
@@ -306,14 +314,19 @@ func (l Loop) Watch(ctx context.Context, ds []config.Deployable, report func(str
 						states[i].dependencyHash = ""
 						states[i].runtime = runtime
 					}
+				} else if states[i].failures == 0 && states[i].watch.quiet() {
+					continue
 				}
+				states[i].watch.close()
 				ps, err := files(l.Bazel.Run, l.Root, states[i].d.SourceRoots, states[i].d.SyncExcludes)
 				if err != nil {
 					report(err.Error())
 					continue
 				}
+				states[i].watch.start(l.Root, ps)
 				h, err := fingerprint(ps)
 				if err != nil {
+					states[i].watch.close()
 					report(err.Error())
 					continue
 				}
@@ -324,11 +337,13 @@ func (l Loop) Watch(ctx context.Context, ds []config.Deployable, report func(str
 				d := states[i].d
 				dependencyFiles, err := files(l.Bazel.Run, l.Root, d.DependencyPaths, d.SyncExcludes)
 				if err != nil {
+					states[i].watch.close()
 					report(err.Error())
 					continue
 				}
 				dependencyHash, err := fingerprint(dependencyFiles)
 				if err != nil {
+					states[i].watch.close()
 					report(err.Error())
 					continue
 				}
