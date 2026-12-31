@@ -49,5 +49,9 @@ own GitHub-hosted CI.)
    readiness recovery, two branch hosts in one browser profile, internal hops,
    rerunning `dev up`, fallback after deletion, TTL cleanup, installing from a
    clean checkout, and a healthy Argo base.
-3. Tag the release.
+3. Set `tag` to the intended release tag. Tag the commit only if this check passes.
+
+   ```sh
+   test "$(go run ./cmd/dev version)" = "${tag:?set tag to the intended release tag}"
+   ```
 4. Test the published `@latest` install separately.
