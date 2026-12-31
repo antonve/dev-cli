@@ -63,8 +63,14 @@ dependencies survive config changes, `dev down` and expiry.
 
 **A task Lease is stuck.** A timed-out or interrupted task keeps its Lease.
 The next run takes over automatically once that exact Job is Complete or
-Failed. If the Job no longer exists, the CLI won't take over on its own,
-because the old client might only be paused. To recover by hand:
+Failed. If the Job is missing, retry `dev down` after Lease expiry. For a
+route-specific target in the same task namespace, teardown reserves the
+missing name with a Job labelled `dev-cli.io/managed-by=dev-cli-task-reservation`.
+It runs no Pods. Remove that reservation only after confirming the original
+client has stopped and can no longer submit its Job.
+
+For shared targets, older markers without the target template or tasks in
+different namespaces, recover by hand:
 
 1. Make sure the original `dev task` or `dev up` process has stopped.
 2. Confirm `kubectl -n <namespace> get job <job>` returns NotFound.

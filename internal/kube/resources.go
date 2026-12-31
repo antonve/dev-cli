@@ -454,15 +454,8 @@ func (c Client) acquireTaskLock(ctx context.Context, task config.Task, lockNames
 			return nil, fmt.Errorf("refusing to adopt lease/%s", name)
 		}
 		if current.Spec.Holder != "" {
-			exists, terminal, err := c.holderJobState(ctx, current.Spec.Holder)
-			if err != nil {
+			if err := c.prepareTaskTakeover(ctx, task, current, now); err != nil {
 				return nil, err
-			}
-			// Absence is not proof that the prior invoker stopped: it may have
-			// paused after taking the Lease and before creating its Job. Only an
-			// exact terminal Job permits automatic takeover.
-			if !exists || !terminal {
-				return nil, fmt.Errorf("task target %q is locked by %s in lease/%s", task.Target, current.Spec.Holder, name)
 			}
 		}
 	}
@@ -495,6 +488,59 @@ func (c Client) acquireTaskLock(ctx context.Context, task config.Task, lockNames
 	}, nil
 }
 
+func (c Client) prepareTaskTakeover(ctx context.Context, task config.Task, current lease, now time.Time) error {
+	ns, job, _ := strings.Cut(current.Spec.Holder, "/")
+	if ns == "" || job == "" || strings.Contains(job, "/") {
+		return fmt.Errorf("cannot verify task lock holder %q", current.Spec.Holder)
+	}
+	out, err := c.In(ns).RunKubectl(ctx, []string{"get", "job", job, "--ignore-not-found=true", "-o", "json"}, nil)
+	if err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(out)) > 0 {
+		if terminal, err := terminalJob(out); err != nil || terminal {
+			return err
+		}
+	} else {
+		expired := !current.Spec.Renew.IsZero() && current.Spec.Duration > 0 &&
+			!now.Before(current.Spec.Renew.Add(time.Duration(current.Spec.Duration)*time.Second))
+		if expired && ns == task.Namespace && c.TeardownLocks[task.Target] == c.Namespace &&
+			current.Metadata.Annotations["dev-cli.io/task-target"] == task.Target && current.Metadata.ResourceVersion != "" {
+			return c.In(ns).reserveJobName(ctx, job)
+		}
+	}
+	return fmt.Errorf("task target %q is locked by %s in lease/%s", task.Target, current.Spec.Holder, lockName(task.Target))
+}
+
+// The old client may only be paused between acquiring the Lease and creating
+// its Job. Win that exact create before replacing the Lease. Keep the zero-Pod
+// Job outside route cleanup so a late create still fails after teardown.
+func (c Client) reserveJobName(ctx context.Context, name string) error {
+	job := map[string]any{
+		"apiVersion": "batch/v1", "kind": "Job",
+		"metadata": map[string]any{"name": name, "labels": map[string]string{ManagedLabel: "dev-cli-task-reservation"}},
+		"spec": map[string]any{
+			"completions": 0, "parallelism": 0,
+			"template": map[string]any{"spec": map[string]any{
+				"restartPolicy": "Never", "automountServiceAccountToken": false,
+				"containers": []any{map[string]any{
+					"name": "reservation", "image": "invalid.example/never-run",
+					"securityContext": map[string]any{
+						"runAsNonRoot": true, "allowPrivilegeEscalation": false,
+						"capabilities":   map[string]any{"drop": []string{"ALL"}},
+						"seccompProfile": map[string]string{"type": "RuntimeDefault"},
+					},
+				}},
+			}},
+		},
+	}
+	payload, _ := json.Marshal(job)
+	if _, err := c.RunKubectl(ctx, []string{"create", "-f", "-"}, bytes.NewReader(payload)); err != nil {
+		return fmt.Errorf("reserve missing task Job %s/%s: %w", c.Namespace, name, err)
+	}
+	return nil
+}
+
 type jobStatus struct {
 	Status struct {
 		Conditions []struct{ Type, Status string } `json:"conditions"`
@@ -512,22 +558,6 @@ func terminalJob(data []byte) (bool, error) {
 		}
 	}
 	return false, nil
-}
-
-func (c Client) holderJobState(ctx context.Context, holder string) (bool, bool, error) {
-	parts := strings.Split(holder, "/")
-	if len(parts) != 2 {
-		return false, false, fmt.Errorf("cannot verify task lock holder %q", holder)
-	}
-	out, err := c.In(parts[0]).RunKubectl(ctx, []string{"get", "job", parts[1], "--ignore-not-found=true", "-o", "json"}, nil)
-	if err != nil {
-		return false, false, err
-	}
-	if len(bytes.TrimSpace(out)) == 0 {
-		return false, false, nil
-	}
-	terminal, err := terminalJob(out)
-	return true, terminal, err
 }
 
 // RecordedTask is a task Job rendered for one route: variables substituted
@@ -626,6 +656,7 @@ func (c Client) RunRecordedTask(ctx context.Context, taskName string, recorded R
 	if err := c.ensureManaged(ctx, "job", name, taskManaged, owner, route); err != nil {
 		return err
 	}
+	c.recordTeardownLock(recorded, lockNamespace, route)
 	holder := task.Namespace + "/" + name
 	release, err := c.acquireTaskLock(ctx, task, lockNamespace, holder, timeout)
 	if err != nil {
@@ -660,7 +691,6 @@ func (c Client) RunRecordedTask(ctx context.Context, taskName string, recorded R
 			}
 			if condition.Type == "Complete" {
 				release()
-				c.recordTeardownLock(recorded, lockNamespace, route)
 				return nil
 			}
 			if condition.Type == "Failed" {

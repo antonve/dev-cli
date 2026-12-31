@@ -258,11 +258,12 @@ Task rules:
 - `target` names what the task changes, such as a database. One Lease per
   target, in `taskLockNamespace`, makes sure only one task runs against it at
   a time, across task names, owners and namespaces.
-- The Lease is released only when the Job reaches Complete or Failed. If a
-  run is interrupted, the next run takes over only once that exact Job has
-  finished. An expired Lease or a missing Job isn't enough, because the old
-  client may only be paused and could still create the Job. See
-  [troubleshooting](troubleshooting.md) for manual recovery.
+- An existing holder Job must reach Complete or Failed before takeover.
+  When the Job is missing and the Lease has expired, teardown can reclaim
+  a route-specific target in the same task namespace. It first creates a
+  zero-Pod Job with the missing name. If the original client resumes, only
+  one create can succeed. The reservation survives route cleanup to block
+  late creates. See [troubleshooting](troubleshooting.md) for recovery.
 - After the last teardown hook succeeds, dev tries to delete each unheld
   Lease whose teardown hooks all use `${DEV_ROUTE}` in the target. Shared
   targets and older records without a target template keep their Leases.

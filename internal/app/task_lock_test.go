@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/antonve/dev-cli/internal/kube"
 	"github.com/antonve/dev-cli/internal/naming"
@@ -25,6 +26,35 @@ func (r *taskLockRunner) Run(ctx context.Context, command string, args []string,
 		return r.headlessRunner.Run(ctx, command, args, in)
 	}
 	key := "locks/lease/" + r.name
+	if args[4] == "create" && args[3] == "ns" {
+		b, err := io.ReadAll(in)
+		if err != nil {
+			r.t.Fatal(err)
+		}
+		var job struct {
+			Kind     string
+			Metadata struct {
+				Name   string
+				Labels map[string]string
+			}
+			Spec struct{ Completions, Parallelism, TTLSecondsAfterFinished *int }
+		}
+		if err := json.Unmarshal(b, &job); err != nil {
+			r.t.Fatal(err)
+		}
+		if job.Kind == "Job" && job.Metadata.Name == "tenant-paused" {
+			r.events = append(r.events, "reserve")
+			if r.scenario == "holder resumed" {
+				return nil, errors.New("AlreadyExists")
+			}
+			if job.Spec.Completions == nil || *job.Spec.Completions != 0 || job.Spec.Parallelism == nil || *job.Spec.Parallelism != 0 ||
+				job.Spec.TTLSecondsAfterFinished != nil || job.Metadata.Labels[kube.ManagedLabel] == "dev-cli-task" {
+				r.t.Fatalf("reservation can run or disappear during cleanup: %s", b)
+			}
+			return nil, nil
+		}
+		in = bytes.NewReader(b)
+	}
 	if args[4] == "delete" && args[5] == "--raw" {
 		r.events = append(r.events, "delete-lease")
 		if args[3] != "locks" || args[6] != "/apis/coordination.k8s.io/v1/namespaces/locks/leases/"+r.name || strings.Join(args[7:], " ") != "-f -" {
@@ -80,6 +110,7 @@ func (r *taskLockRunner) Run(ctx context.Context, command string, args []string,
 
 func TestDownTaskLease(t *testing.T) {
 	for _, scenario := range []string{
+		"expired checkout", "expired recorded", "holder resumed", "unexpired", "expired shared", "expired active", "expired foreign", "expired no duration",
 		"checkout", "recorded", "shared", "shared stop", "shared after", "held", "foreign",
 		"wrong target", "wrong namespace", "missing uid", "missing version", "forbidden", "reacquired", "failed hook",
 	} {
@@ -89,7 +120,7 @@ func TestDownTaskLease(t *testing.T) {
 			cfg.Namespaces, cfg.TaskLockNamespace = []string{"ns", "locks"}, "locks"
 			for i, task := range cfg.Tasks {
 				cfg.Tasks[i].Target = "db.data/tenant-${DEV_ROUTE}"
-				if scenario == "shared" || scenario == "shared "+task.Name {
+				if scenario == "shared" || scenario == "expired shared" || scenario == "shared "+task.Name {
 					// A fixed target can look exactly like a rendered route target.
 					cfg.Tasks[i].Target = "db.data/tenant-" + naming.RouteKey("alice", "feature/hooks")
 				}
@@ -109,8 +140,30 @@ func TestDownTaskLease(t *testing.T) {
 				t.Fatal("up did not leave the task Lease")
 			}
 			r.objects["locks/lease/other"] = []byte(`{"kind":"Lease"}`)
+			expired := strings.HasPrefix(scenario, "expired ") || scenario == "holder resumed"
+			if expired || scenario == "unexpired" {
+				key := "locks/lease/" + r.name
+				var obj map[string]any
+				if err := json.Unmarshal(r.objects[key], &obj); err != nil {
+					t.Fatal(err)
+				}
+				spec := obj["spec"].(map[string]any)
+				spec["holderIdentity"] = "ns/tenant-paused"
+				if expired {
+					spec["renewTime"] = time.Now().Add(-time.Hour).Format(time.RFC3339)
+				}
+				switch scenario {
+				case "expired active":
+					r.objects["ns/job/tenant-paused"] = []byte(`{"status":{"active":1}}`)
+				case "expired foreign":
+					spec["holderIdentity"] = "other/tenant-paused"
+				case "expired no duration":
+					delete(spec, "leaseDurationSeconds")
+				}
+				r.objects[key], _ = json.Marshal(obj)
+			}
 			args := []string{"down", "--config", "config.json", "--owner", "alice"}
-			if scenario == "recorded" || scenario == "shared" {
+			if scenario == "recorded" || scenario == "shared" || expired && scenario != "expired checkout" {
 				leaveCheckout(t, base)
 				args = []string{"down", "--headless", "--namespace", "ns", "--route", route}
 			}
@@ -119,6 +172,15 @@ func TestDownTaskLease(t *testing.T) {
 			}
 			var out bytes.Buffer
 			err := run(context.Background(), args, &out, &out, r)
+			reclaim := scenario == "expired checkout" || scenario == "expired recorded"
+			if (expired || scenario == "unexpired") && !reclaim {
+				if err == nil || (eventIndex(r.events, "reserve") >= 0) != (scenario == "holder resumed") ||
+					eventIndex(r.events, "job:stop") >= 0 || r.objects[markerKey(route)] == nil ||
+					!bytes.Contains(r.objects["locks/lease/"+r.name], []byte("/tenant-paused")) {
+					t.Fatalf("unsafe takeover: %v %v", err, r.events)
+				}
+				return
+			}
 			if scenario == "failed hook" {
 				if err == nil || !strings.Contains(err.Error(), "task after failed") {
 					t.Fatalf("expected hook failure: %v", err)
@@ -126,7 +188,10 @@ func TestDownTaskLease(t *testing.T) {
 			} else if err != nil || r.objects[markerKey(route)] != nil {
 				t.Fatalf("teardown failed: %v\n%s", err, out.String())
 			}
-			wantDelete := scenario == "checkout" || scenario == "recorded"
+			if reclaim {
+				assertOrder(t, r.events, [2]string{"reserve", "job:stop"}, [2]string{"complete:stop", "job:after"})
+			}
+			wantDelete := reclaim || scenario == "checkout" || scenario == "recorded"
 			refused := scenario == "forbidden" || scenario == "reacquired"
 			if refused && !strings.Contains(out.String(), "warning:") {
 				t.Fatalf("missing warning: %s", out.String())

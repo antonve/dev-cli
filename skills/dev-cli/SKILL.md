@@ -63,8 +63,8 @@ Dependencies and tasks run only when asked for:
 - `dev task <name>` or `dev up --task <name>`, in the order the repository
   needs. A failed task stops `up` and never resets anything.
 - Never delete a task Lease. If a Lease is stuck and its Job no longer
-  exists, prove the original client has stopped, then follow the
-  compare-and-set recovery in dev-cli's `docs/troubleshooting.md`.
+  exists, retry `dev down` after Lease expiry for a route-specific target.
+  See dev-cli's `docs/troubleshooting.md` for other cases and name reservations.
 
 Run `dev up` in a terminal that will survive the session. Record the checkout,
 branch, owner and terminal or log handle. Only one loop per checkout and
