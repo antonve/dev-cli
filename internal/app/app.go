@@ -201,7 +201,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, r execx.R
 		if err != nil {
 			return err
 		}
-		return runTask(ctx, k, bz, cfg, f.Arg(0), rev, c.owner, route, stdout)
+		return runTask(ctx, k, taskPublisher{bz: bz}, cfg, f.Arg(0), rev, c.owner, route, stdout)
 	case "up":
 		if err := preflight(ctx, g, k, cfg, c.base); err != nil {
 			return err
@@ -307,7 +307,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, r execx.R
 		}
 		// Teardown images are published while the marker already guards the
 		// route, then recorded so the route can be torn down headlessly.
-		teardown, err := recordTeardown(ctx, k, bz, cfg, rev, route, stdout)
+		images := taskPublisher{bz: bz}
+		if !production {
+			images.digests = make(map[taskImage]string)
+		}
+		teardown, err := recordTeardown(ctx, k, images, cfg, rev, route, stdout)
 		if err != nil {
 			return err
 		}
@@ -332,11 +336,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, r execx.R
 			}
 			fmt.Fprintln(stdout, "ready dependency", name)
 		}
-		if err := runHooks(ctx, k, bz, cfg, cfg.Hooks.BeforeUp, rev, c.owner, route, stdout); err != nil {
+		if err := runHooks(ctx, k, images, cfg, cfg.Hooks.BeforeUp, rev, c.owner, route, stdout); err != nil {
 			return err
 		}
 		for _, name := range selectedTasks {
-			if err := runTask(ctx, k, bz, cfg, name, rev, c.owner, route, stdout); err != nil {
+			if err := runTask(ctx, k, images, cfg, name, rev, c.owner, route, stdout); err != nil {
 				return err
 			}
 		}
@@ -368,7 +372,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, r execx.R
 			fmt.Fprintf(stdout, "resolved %s to %s\n", d.Name, resolved)
 		}
 		for _, d := range ds {
-			if err := runHooks(ctx, k, bz, cfg, cfg.Hooks.Deployables[d.Name].BeforeStart, rev, c.owner, route, stdout); err != nil {
+			if err := runHooks(ctx, k, images, cfg, cfg.Hooks.Deployables[d.Name].BeforeStart, rev, c.owner, route, stdout); err != nil {
 				return err
 			}
 			if err := k.ApplyOverlay(ctx, cfg, d, resolvedImages[d.Name], c.owner, branch, rev, c.base, merge, route, expiry); err != nil {
@@ -593,9 +597,9 @@ func resolveProfileContext(ctx context.Context, g gitx.Git, k kube.Client, cfg c
 	return effective, profile, k, nil
 }
 
-func runHooks(ctx context.Context, k kube.Client, bz bazel.Bazel, cfg config.Config, tasks []string, revision, owner, route string, w io.Writer) error {
+func runHooks(ctx context.Context, k kube.Client, images taskPublisher, cfg config.Config, tasks []string, revision, owner, route string, w io.Writer) error {
 	for _, name := range tasks {
-		if err := runTask(ctx, k, bz, cfg, name, revision, owner, route, w); err != nil {
+		if err := runTask(ctx, k, images, cfg, name, revision, owner, route, w); err != nil {
 			return err
 		}
 	}
@@ -683,7 +687,7 @@ func teardownRoute(ctx context.Context, k kube.Client, cfg *config.Config, owner
 			if recorded {
 				return runRecordedHooks(ctx, k, *marker.Teardown, tasks, marker.Revision, owner, route, w)
 			}
-			return runHooks(ctx, k, bz, *cfg, tasks, marker.Revision, owner, route, w)
+			return runHooks(ctx, k, taskPublisher{bz: bz}, *cfg, tasks, marker.Revision, owner, route, w)
 		}
 		removeDependencies = func() error {
 			for _, dependency := range cfg.Dependencies {
@@ -957,7 +961,27 @@ func logs(ctx context.Context, k kube.Client, cfg config.Config, route, service 
 	return nil
 }
 
-func runTask(ctx context.Context, k kube.Client, bz bazel.Bazel, cfg config.Config, name, revision, owner, route string, w io.Writer) error {
+type taskImage struct{ name, target string }
+
+type taskPublisher struct {
+	bz      bazel.Bazel
+	digests map[taskImage]string
+}
+
+// One development up uses a single registry and tag for all its tasks.
+func (p taskPublisher) publish(ctx context.Context, cfg config.Config, task config.Task, tag string, w io.Writer) (string, error) {
+	key := taskImage{task.ImageName, task.PushTarget}
+	if image, ok := p.digests[key]; ok {
+		return image, nil
+	}
+	image, err := publish(ctx, p.bz, cfg, task.ImageName, task.PushTarget, tag, w)
+	if err == nil && p.digests != nil {
+		p.digests[key] = image
+	}
+	return image, err
+}
+
+func runTask(ctx context.Context, k kube.Client, images taskPublisher, cfg config.Config, name, revision, owner, route string, w io.Writer) error {
 	task, ok := cfg.Task(name)
 	if !ok {
 		return fmt.Errorf("unknown task %q", name)
@@ -974,7 +998,7 @@ func runTask(ctx context.Context, k kube.Client, bz bazel.Bazel, cfg config.Conf
 	image := ""
 	if task.PushTarget != "" {
 		var err error
-		image, err = publish(ctx, bz, cfg, task.ImageName, task.PushTarget, route+"-"+shortRevision(revision), w)
+		image, err = images.publish(ctx, cfg, task, route+"-"+shortRevision(revision), w)
 		if err != nil {
 			return err
 		}
