@@ -9,7 +9,6 @@ import (
 	"sort"
 	"time"
 
-	"github.com/antonve/dev-cli/internal/bazel"
 	"github.com/antonve/dev-cli/internal/config"
 	"github.com/antonve/dev-cli/internal/execx"
 	"github.com/antonve/dev-cli/internal/kube"
@@ -171,7 +170,7 @@ func runRecordedHooks(ctx context.Context, k kube.Client, recorded kube.Teardown
 
 // recordTeardown publishes the images of the route's teardown tasks and
 // renders everything teardown needs into the marker's Teardown record.
-func recordTeardown(ctx context.Context, k kube.Client, bz bazel.Bazel, cfg config.Config, revision, route string, w io.Writer) (*kube.Teardown, error) {
+func recordTeardown(ctx context.Context, k kube.Client, images taskPublisher, cfg config.Config, revision, route string, w io.Writer) (*kube.Teardown, error) {
 	recorded := &kube.Teardown{Namespaces: cfg.Namespaces, TaskLockNamespace: cfg.TaskLockNamespace, Tasks: map[string]kube.RecordedTask{}}
 	names := append([]string{}, cfg.Hooks.AfterDown...)
 	for _, hooks := range cfg.Hooks.Deployables {
@@ -189,7 +188,7 @@ func recordTeardown(ctx context.Context, k kube.Client, bz bazel.Bazel, cfg conf
 		image := ""
 		if task.PushTarget != "" {
 			var err error
-			if image, err = publish(ctx, bz, cfg, task.ImageName, task.PushTarget, route+"-"+shortRevision(revision), w); err != nil {
+			if image, err = images.publish(ctx, cfg, task, route+"-"+shortRevision(revision), w); err != nil {
 				return nil, err
 			}
 			fmt.Fprintf(w, "resolved teardown task %s to %s\n", name, image)
