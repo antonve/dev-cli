@@ -396,18 +396,36 @@ func lockName(target string) string {
 	return "dev-task-" + hex.EncodeToString(sum[:])[:16]
 }
 
-func (c Client) recordTeardownLock(task RecordedTask, namespace, route string) {
-	if c.TeardownLocks == nil {
-		return
+// TeardownTaskLocks classifies all hooks before the first can reclaim a
+// Lease. One fixed target, even on a later hook, makes that target shared.
+// A nil checkout selects the marker's recorded tasks.
+func (c Client) TeardownTaskLocks(route string, names []string, checkout *config.Config, recorded *Teardown) (map[string]string, error) {
+	locks := make(map[string]string)
+	for _, name := range names {
+		var target, template, namespace string
+		if checkout != nil {
+			task, _ := checkout.Task(name)
+			rendered, err := substitute(task.Target, route, task.Namespace, c.Variables)
+			if err != nil {
+				return nil, fmt.Errorf("task %s target: %w", name, err)
+			}
+			target, template, namespace = rendered, task.Target, checkout.TaskLockNamespace
+		} else {
+			task := recorded.Tasks[name]
+			target, template, namespace = task.Target, task.TargetTemplate, recorded.TaskLockNamespace
+			// Older markers have only the rendered target.
+			rendered, err := substitute(template, route, task.Namespace, c.Variables)
+			if err != nil || rendered != target {
+				template = ""
+			}
+		}
+		if !strings.Contains(template, "${DEV_ROUTE}") {
+			locks[target] = ""
+		} else if _, seen := locks[target]; !seen {
+			locks[target] = namespace
+		}
 	}
-	// Every hook using this target must prove it belongs to this route.
-	// Older markers only have the rendered target, which could be shared.
-	target, err := substitute(task.TargetTemplate, route, task.Namespace, c.Variables)
-	if err != nil || !strings.Contains(task.TargetTemplate, "${DEV_ROUTE}") || target != task.Target {
-		c.TeardownLocks[task.Target] = ""
-	} else if _, seen := c.TeardownLocks[target]; !seen {
-		c.TeardownLocks[target] = namespace
-	}
+	return locks, nil
 }
 
 func (c Client) DeleteTaskLock(ctx context.Context, target string) error {
@@ -504,7 +522,7 @@ func (c Client) prepareTaskTakeover(ctx context.Context, task config.Task, curre
 	} else {
 		expired := !current.Spec.Renew.IsZero() && current.Spec.Duration > 0 &&
 			!now.Before(current.Spec.Renew.Add(time.Duration(current.Spec.Duration)*time.Second))
-		if expired && ns == task.Namespace && c.TeardownLocks[task.Target] == c.Namespace &&
+		if expired && ns == task.Namespace && c.Namespace != "" && c.TeardownLocks[task.Target] == c.Namespace &&
 			current.Metadata.Annotations["dev-cli.io/task-target"] == task.Target && current.Metadata.ResourceVersion != "" {
 			return c.In(ns).reserveJobName(ctx, job)
 		}
@@ -656,7 +674,6 @@ func (c Client) RunRecordedTask(ctx context.Context, taskName string, recorded R
 	if err := c.ensureManaged(ctx, "job", name, taskManaged, owner, route); err != nil {
 		return err
 	}
-	c.recordTeardownLock(recorded, lockNamespace, route)
 	holder := task.Namespace + "/" + name
 	release, err := c.acquireTaskLock(ctx, task, lockNamespace, holder, timeout)
 	if err != nil {

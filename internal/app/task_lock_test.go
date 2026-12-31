@@ -26,6 +26,12 @@ func (r *taskLockRunner) Run(ctx context.Context, command string, args []string,
 		return r.headlessRunner.Run(ctx, command, args, in)
 	}
 	key := "locks/lease/" + r.name
+	const paused = "ns/job/tenant-paused"
+	if args[4] == "delete" && args[5] == "jobs" && args[3] == "ns" && r.objects[paused] != nil {
+		if !strings.Contains(args[7], kube.ManagedLabel+"=dev-cli-task,") {
+			r.t.Fatalf("cleanup can delete the name reservation: %v", args)
+		}
+	}
 	if args[4] == "create" && args[3] == "ns" {
 		b, err := io.ReadAll(in)
 		if err != nil {
@@ -44,13 +50,14 @@ func (r *taskLockRunner) Run(ctx context.Context, command string, args []string,
 		}
 		if job.Kind == "Job" && job.Metadata.Name == "tenant-paused" {
 			r.events = append(r.events, "reserve")
-			if r.scenario == "holder resumed" {
+			if r.scenario == "holder resumed" || r.objects[paused] != nil {
 				return nil, errors.New("AlreadyExists")
 			}
 			if job.Spec.Completions == nil || *job.Spec.Completions != 0 || job.Spec.Parallelism == nil || *job.Spec.Parallelism != 0 ||
 				job.Spec.TTLSecondsAfterFinished != nil || job.Metadata.Labels[kube.ManagedLabel] == "dev-cli-task" {
 				r.t.Fatalf("reservation can run or disappear during cleanup: %s", b)
 			}
+			r.objects[paused] = b
 			return nil, nil
 		}
 		in = bytes.NewReader(b)
@@ -111,6 +118,7 @@ func (r *taskLockRunner) Run(ctx context.Context, command string, args []string,
 func TestDownTaskLease(t *testing.T) {
 	for _, scenario := range []string{
 		"expired checkout", "expired recorded", "holder resumed", "unexpired", "expired shared", "expired active", "expired foreign", "expired no duration",
+		"expired shared stop", "expired shared after", "expired checkout shared stop", "expired checkout shared after",
 		"checkout", "recorded", "shared", "shared stop", "shared after", "held", "foreign",
 		"wrong target", "wrong namespace", "missing uid", "missing version", "forbidden", "reacquired", "failed hook",
 	} {
@@ -120,7 +128,7 @@ func TestDownTaskLease(t *testing.T) {
 			cfg.Namespaces, cfg.TaskLockNamespace = []string{"ns", "locks"}, "locks"
 			for i, task := range cfg.Tasks {
 				cfg.Tasks[i].Target = "db.data/tenant-${DEV_ROUTE}"
-				if scenario == "shared" || scenario == "expired shared" || scenario == "shared "+task.Name {
+				if scenario == "shared" || scenario == "expired shared" || strings.HasSuffix(scenario, "shared "+task.Name) {
 					// A fixed target can look exactly like a rendered route target.
 					cfg.Tasks[i].Target = "db.data/tenant-" + naming.RouteKey("alice", "feature/hooks")
 				}
@@ -163,7 +171,7 @@ func TestDownTaskLease(t *testing.T) {
 				r.objects[key], _ = json.Marshal(obj)
 			}
 			args := []string{"down", "--config", "config.json", "--owner", "alice"}
-			if scenario == "recorded" || scenario == "shared" || expired && scenario != "expired checkout" {
+			if scenario == "recorded" || scenario == "shared" || expired && !strings.Contains(scenario, "checkout") {
 				leaveCheckout(t, base)
 				args = []string{"down", "--headless", "--namespace", "ns", "--route", route}
 			}
@@ -190,6 +198,10 @@ func TestDownTaskLease(t *testing.T) {
 			}
 			if reclaim {
 				assertOrder(t, r.events, [2]string{"reserve", "job:stop"}, [2]string{"complete:stop", "job:after"})
+				late := strings.NewReader(`{"kind":"Job","metadata":{"name":"tenant-paused"}}`)
+				if _, err := (kube.Client{Run: r, Namespace: "ns"}).RunKubectl(context.Background(), []string{"create", "-f", "-"}, late); err == nil || !strings.Contains(err.Error(), "AlreadyExists") {
+					t.Fatalf("late create after teardown: %v", err)
+				}
 			}
 			wantDelete := reclaim || scenario == "checkout" || scenario == "recorded"
 			refused := scenario == "forbidden" || scenario == "reacquired"

@@ -661,7 +661,11 @@ func teardownRoute(ctx context.Context, k kube.Client, cfg *config.Config, owner
 			return false, fmt.Errorf("route %s belongs to %s", route, marker.Owner)
 		}
 	}
-	if marker != nil && cfg != nil && !recordedHooks(*cfg, route, marker) {
+	checkout := cfg
+	if cfg != nil && recordedHooks(*cfg, route, marker) {
+		checkout = nil
+	}
+	if marker != nil && checkout != nil {
 		for _, name := range marker.Hooks.TaskNames() {
 			if _, ok := cfg.Task(name); !ok {
 				return false, fmt.Errorf("route %s recorded task %q is missing from config", route, name)
@@ -674,7 +678,7 @@ func teardownRoute(ctx context.Context, k kube.Client, cfg *config.Config, owner
 	var removeDependencies func() error
 	if cfg != nil {
 		namespaces = cfg.Namespaces
-		recorded := recordedHooks(*cfg, route, marker)
+		recorded := checkout == nil
 		if recorded {
 			for _, namespace := range marker.Teardown.Namespaces {
 				if !slices.Contains(namespaces, namespace) {
@@ -774,13 +778,16 @@ func teardownRoute(ctx context.Context, k kube.Client, cfg *config.Config, owner
 		}
 	}
 	if marker != nil {
-		k.TeardownLocks = make(map[string]string)
+		var hooks []string
 		for _, name := range marker.Deployables {
-			if err := runTasks(marker.Hooks.Deployables[name].AfterStop); err != nil {
-				return false, err
-			}
+			hooks = append(hooks, marker.Hooks.Deployables[name].AfterStop...)
 		}
-		if err := runTasks(marker.Hooks.AfterDown); err != nil {
+		hooks = append(hooks, marker.Hooks.AfterDown...)
+		k.TeardownLocks, err = k.TeardownTaskLocks(route, hooks, checkout, marker.Teardown)
+		if err != nil {
+			return false, err
+		}
+		if err := runTasks(hooks); err != nil {
 			return false, err
 		}
 		for target, namespace := range k.TeardownLocks {
